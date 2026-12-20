@@ -1,0 +1,15 @@
+[package]
+name = "uma_portrait"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+retour = { path = "vendor/retour-0.3.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+strip = true
+panic = "abort"

@@ -1,0 +1,2223 @@
+//! uma_portrait — Phase 2 working Portrait Mode prototype for Umamusume Steam Global.
+//!
+//! Uses only trampoline-safe `retour::GenericDetour` hooks and pure replacements
+//! verified against Steam Global's unpacked `GameAssembly.dll`.
+//!
+//! Hotkeys (when game window is focused):
+//! - F9  : toggle Portrait Mode ON/OFF live
+//! - F10 : toggle portrait aspect ratio between 3:4 (native center pane) and 9:16
+//!
+//! Exports `DllMain` only (intentionally does NOT export `hachimi_init`).
+
+use retour::GenericDetour;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+type HMODULE = *mut c_void;
+type Domain = *mut c_void;
+type Thread = *mut c_void;
+type Assembly = *mut c_void;
+type Image = *mut c_void;
+type Class = *mut c_void;
+type Method = *const c_void;
+type Field = *mut c_void;
+type Object = *mut c_void;
+type Il2CppType = *mut c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleA(lp_module_name: *const c_char) -> HMODULE;
+    fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const c_char) -> *mut c_void;
+    fn GetModuleFileNameW(h_module: HMODULE, lp_filename: *mut u16, n_size: u32) -> u32;
+    fn DisableThreadLibraryCalls(h_lib_module: HMODULE) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+    fn GetClientRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+    fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn GetForegroundWindow() -> isize;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+const SPI_GETWORKAREA: u32 = 0x0030;
+const WM_SIZING: u32 = 0x0214;
+const WM_APP_APPLY: u32 = 0x8001;
+const WM_APP_TICK: u32 = 0x8002;
+const VK_F9: i32 = 0x78;
+const VK_F10: i32 = 0x79;
+
+const WMSZ_LEFT: usize = 1;
+const WMSZ_RIGHT: usize = 2;
+const WMSZ_TOP: usize = 3;
+const WMSZ_TOPLEFT: usize = 4;
+const WMSZ_TOPRIGHT: usize = 5;
+const WMSZ_BOTTOM: usize = 6;
+const WMSZ_BOTTOMLEFT: usize = 7;
+const WMSZ_BOTTOMRIGHT: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default, Debug)]
+struct OrigRects {
+    left: Option<Rect>,
+    center: Option<Rect>,
+    right: Option<Rect>,
+    full: Option<Rect>,
+}
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+static T0: OnceLock<Instant> = OnceLock::new();
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+static PORTRAIT_ENABLED: AtomicBool = AtomicBool::new(true);
+static USE_9_16: AtomicBool = AtomicBool::new(true);
+static IS_VERTICAL: AtomicBool = AtomicBool::new(false);
+static IN_ADJUST_SAFE_AREA: AtomicBool = AtomicBool::new(false);
+static LAST_RT_W: AtomicI32 = AtomicI32::new(0);
+static WIRED_HEADER: AtomicUsize = AtomicUsize::new(0);
+static WIRED_SM_FOOTER: AtomicUsize = AtomicUsize::new(0);
+static LOGGED_SMF_SETUP: AtomicBool = AtomicBool::new(false);
+static GAME_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_UI_MANAGER: AtomicUsize = AtomicUsize::new(0);
+static SAVED_LANDSCAPE_W: AtomicI32 = AtomicI32::new(1280);
+static SAVED_LANDSCAPE_H: AtomicI32 = AtomicI32::new(720);
+
+static ORIG_RECTS: OnceLock<OrigRects> = OnceLock::new();
+static HANDLES: OnceLock<RuntimeHandles> = OnceLock::new();
+
+type FnSetBlitRect = unsafe extern "C" fn(*mut c_void, i32, *const c_void);
+type FnCreateRT = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnUiDataSetEnable = unsafe extern "C" fn(*mut c_void, bool, *const c_void);
+type FnGetTouchCamType = unsafe extern "C" fn(f32, *const c_void) -> i32;
+type FnGetTouchOffsetX = unsafe extern "C" fn(i32, *const c_void) -> f32;
+type FnKeepAspect = unsafe extern "C" fn(f32, f32, *const c_void);
+type FnSetPreventReshape = unsafe extern "C" fn(bool, *const c_void);
+type FnWndProc = unsafe extern "C" fn(isize, u32, usize, isize, *const c_void) -> isize;
+type FnPushSteamDialog = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> bool;
+type FnAdjustSplitTouch = unsafe extern "C" fn(*mut Vec2, *const c_void) -> i32;
+type FnGallopMousePos = unsafe extern "C" fn(*mut Vec3, *const c_void) -> *mut Vec3;
+type FnScreenGetWidth = unsafe extern "C" fn(*const c_void) -> i32;
+type FnTapAdjustTouch = unsafe extern "C" fn(*mut c_void, *mut Vec3, *const c_void);
+type FnHeaderInit = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnHeaderOnClickMenu = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnSmFooterSetup = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnSmFooterSetBtnEnable = unsafe extern "C" fn(*mut c_void, bool, bool, bool, bool, *const c_void);
+type FnHomeMenuOpen = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32, *const c_void);
+type FnSmfOnClick = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnSmLogPush = unsafe extern "C" fn(*mut c_void, i32, i32, *const c_void) -> *mut c_void;
+type FnTopMenuSetupPos = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnReserveRightDialog = unsafe extern "C" fn(*const c_void);
+type FnInstantiateDialog = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+type FnTitleOriMoveNext = unsafe extern "C" fn(*mut c_void, *const c_void) -> bool;
+
+static H_SET_BLIT_RECT: OnceLock<GenericDetour<FnSetBlitRect>> = OnceLock::new();
+static H_CREATE_RT: OnceLock<GenericDetour<FnCreateRT>> = OnceLock::new();
+static H_UIDATA_SET_ENABLE: OnceLock<GenericDetour<FnUiDataSetEnable>> = OnceLock::new();
+static H_GET_TOUCH_CAM_TYPE: OnceLock<GenericDetour<FnGetTouchCamType>> = OnceLock::new();
+static H_GET_TOUCH_OFFSET_X: OnceLock<GenericDetour<FnGetTouchOffsetX>> = OnceLock::new();
+static H_KEEP_ASPECT: OnceLock<GenericDetour<FnKeepAspect>> = OnceLock::new();
+static H_SET_PREVENT_RESHAPE: OnceLock<GenericDetour<FnSetPreventReshape>> = OnceLock::new();
+static H_WNDPROC: OnceLock<GenericDetour<FnWndProc>> = OnceLock::new();
+static H_PUSH_STEAM_DIALOG: OnceLock<GenericDetour<FnPushSteamDialog>> = OnceLock::new();
+static H_ADJUST_SPLIT_TOUCH: OnceLock<GenericDetour<FnAdjustSplitTouch>> = OnceLock::new();
+static H_GALLOP_MOUSE_POS: OnceLock<GenericDetour<FnGallopMousePos>> = OnceLock::new();
+static H_SCREEN_GET_WIDTH: OnceLock<GenericDetour<FnScreenGetWidth>> = OnceLock::new();
+static H_TAP_ADJUST_TOUCH: OnceLock<GenericDetour<FnTapAdjustTouch>> = OnceLock::new();
+static H_HEADER_INIT: OnceLock<GenericDetour<FnHeaderInit>> = OnceLock::new();
+static H_HEADER_ON_CLICK_MENU: OnceLock<GenericDetour<FnHeaderOnClickMenu>> = OnceLock::new();
+static H_SMF_SETUP: OnceLock<GenericDetour<FnSmFooterSetup>> = OnceLock::new();
+static H_SMF_SET_BTN_ENABLE: OnceLock<GenericDetour<FnSmFooterSetBtnEnable>> = OnceLock::new();
+static H_HOME_MENU_OPEN: OnceLock<GenericDetour<FnHomeMenuOpen>> = OnceLock::new();
+static H_SMF_ON_CLICK_LOG: OnceLock<GenericDetour<FnSmfOnClick>> = OnceLock::new();
+static H_SMF_ON_CLICK_MENU: OnceLock<GenericDetour<FnSmfOnClick>> = OnceLock::new();
+static H_SM_LOG_PUSH: OnceLock<GenericDetour<FnSmLogPush>> = OnceLock::new();
+static H_TOPMENU_SETUP_POS: OnceLock<GenericDetour<FnTopMenuSetupPos>> = OnceLock::new();
+static H_RESERVE_RIGHT_DIALOG: OnceLock<GenericDetour<FnReserveRightDialog>> = OnceLock::new();
+static H_INSTANTIATE_DIALOG: OnceLock<GenericDetour<FnInstantiateDialog>> = OnceLock::new();
+static H_TITLE_ORI_MOVENEXT: OnceLock<GenericDetour<FnTitleOriMoveNext>> = OnceLock::new();
+
+struct RuntimeHandles {
+    runtime_invoke: Option<FnRuntimeInvoke>,
+    field_static_get_value: Option<FnFieldStaticGetValue>,
+    field_static_set_value: Option<FnFieldStaticSetValue>,
+    f_screen_is_vertical: Field,
+    f_open_right_reserved: Field,
+    screen_get_width_fn: unsafe extern "C" fn(*const c_void) -> i32,
+    screen_get_width_m: Method,
+    screen_get_height_fn: unsafe extern "C" fn(*const c_void) -> i32,
+    screen_get_height_m: Method,
+    screen_set_res_fn: Option<unsafe extern "C" fn(i32, i32, bool, *const c_void)>,
+    screen_set_res_m: Method,
+    cam_get_rect_fn: Option<unsafe extern "C" fn(*mut c_void, *mut Rect, *const c_void)>,
+    cam_get_rect_m: Method,
+    cam_set_rect_fn: Option<unsafe extern "C" fn(*mut c_void, *const Rect, *const c_void)>,
+    cam_set_rect_m: Method,
+    beh_set_enabled_fn: Option<unsafe extern "C" fn(*mut c_void, bool, *const c_void)>,
+    beh_set_enabled_m: Method,
+    steam_disable_cam_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+    steam_disable_cam_m: Method,
+    ui_create_rt_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+    ui_create_rt_m: Method,
+    ui_adjust_safe_area_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+    ui_adjust_safe_area_m: Method,
+    set_prevent_reshape_fn: Option<FnSetPreventReshape>,
+    set_prevent_reshape_m: Method,
+    tex_get_width_m: Method,
+    tex_get_height_m: Method,
+    // TapEffect alignment handles
+    input_mouse_pos_fn: Option<unsafe extern "C" fn(*mut Vec3, *const c_void)>,
+    input_mouse_pos_m: Method,
+    cam_pixel_w_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> i32>,
+    cam_pixel_w_m: Method,
+    cam_pixel_h_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> i32>,
+    cam_pixel_h_m: Method,
+    cam_s2w_fn: Option<unsafe extern "C" fn(*mut c_void, *const Vec3, i32, *mut Vec3, *const c_void)>,
+    cam_s2w_m: Method,
+    tf_inv_fn: Option<unsafe extern "C" fn(*mut c_void, *const Vec3, *mut Vec3, *const c_void)>,
+    tf_inv_m: Method,
+    // TapEffectController instance field offsets
+    off_tap_cam: Option<usize>,
+    off_tap_cam_tf: Option<usize>,
+    // Menu / Footer live check & toggle handles
+    comp_get_go_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void>,
+    comp_get_go_m: Method,
+    go_active_self_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> bool>,
+    go_active_self_m: Method,
+    go_set_active_fn: Option<unsafe extern "C" fn(*mut c_void, bool, *const c_void)>,
+    go_set_active_m: Method,
+    sel_set_interactable_fn: Option<unsafe extern "C" fn(*mut c_void, bool, *const c_void)>,
+    sel_set_interactable_m: Method,
+    steam_close_dialog_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+    steam_close_dialog_m: Method,
+    steam_restore_band_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+    steam_restore_band_m: Method,
+    ori_wrapper_set_fn: Option<unsafe extern "C" fn(*mut c_void, i32, *const c_void)>,
+    ori_wrapper_set_m: Method,
+    // OnClick delegate wiring handles
+    object_new: Option<FnObjectNew>,
+    k_btn_callback: Class,
+    callback_ctor_fn: Option<unsafe extern "C" fn(Object, Object, *const c_void, *const c_void)>,
+    callback_ctor_m: Method,
+    btn_set_on_click_fn: Option<unsafe extern "C" fn(*mut c_void, Object, *const c_void)>,
+    btn_set_on_click_m: Method,
+    m_hdr_on_click_menu: Method,
+    m_smf_on_click_log: Method,
+    m_smf_on_click_menu: Method,
+    off_ui_header: Option<usize>,
+    off_ui_sm_footer: Option<usize>,
+    off_hdr_menu_btn: Option<usize>,
+    off_smf_log_btn: Option<usize>,
+    off_smf_menu_btn: Option<usize>,
+    // UIManager instance field offsets
+    off_ui_steam: Option<usize>,
+    off_ui_blit_cam: Option<usize>,
+    off_ui_texture: Option<usize>,
+    off_ui_left_rect: Option<usize>,
+    off_ui_center_rect: Option<usize>,
+    off_ui_right_rect: Option<usize>,
+    off_ui_full_rect: Option<usize>,
+    // SteamUIManager instance field offsets
+    off_steam_tex_arr: Option<usize>,
+    // SteamUIManager+UIData instance field offsets
+    off_uidata_blit_cam: Option<usize>,
+    off_uidata_left_rect: Option<usize>,
+    off_uidata_right_rect: Option<usize>,
+}
+
+// Raw IL2CPP MethodInfo pointers and resolved function pointers are immutable after init.
+unsafe impl Send for RuntimeHandles {}
+unsafe impl Sync for RuntimeHandles {}
+
+fn exe_dir() -> PathBuf {
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    }
+    let s = String::from_utf16_lossy(&buf[..len as usize]);
+    let p = PathBuf::from(s);
+    p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn init_log() {
+    let p = exe_dir().join("uma_portrait.log");
+    let _ = LOG_PATH.set(p.clone());
+    let _ = T0.set(Instant::now());
+    let _ = LOG_LOCK.set(Mutex::new(()));
+    if let Ok(mut f) = File::create(&p) {
+        let _ = writeln!(f, "[0.000s] uma_portrait Phase 2 starting (F9=toggle portrait, F10=3:4/9:16)");
+        let _ = f.flush();
+    }
+}
+
+fn log(msg: &str) {
+    let Some(p) = LOG_PATH.get() else { return };
+    let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let elapsed = T0.get().map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+    if let Ok(_g) = lock.lock() {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "[{elapsed:.3}s] {msg}");
+            let _ = f.flush();
+        }
+    }
+}
+
+unsafe fn sym<T>(m: HMODULE, name: &[u8]) -> Option<T> {
+    debug_assert_eq!(*name.last().unwrap(), 0);
+    let p = GetProcAddress(m, name.as_ptr() as *const c_char);
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy::<_, T>(&p))
+    }
+}
+
+unsafe fn cstr(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+type FnDomainGet = unsafe extern "C" fn() -> Domain;
+type FnThreadAttach = unsafe extern "C" fn(Domain) -> Thread;
+type FnThreadDetach = unsafe extern "C" fn(Thread);
+type FnDomainGetAssemblies = unsafe extern "C" fn(Domain, *mut usize) -> *const Assembly;
+type FnAssemblyGetImage = unsafe extern "C" fn(Assembly) -> Image;
+type FnClassFromName = unsafe extern "C" fn(Image, *const c_char, *const c_char) -> Class;
+type FnClassGetName = unsafe extern "C" fn(Class) -> *const c_char;
+type FnClassGetNestedTypes = unsafe extern "C" fn(Class, *mut *mut c_void) -> Class;
+type FnClassGetMethodFromName = unsafe extern "C" fn(Class, *const c_char, i32) -> Method;
+type FnClassGetMethods = unsafe extern "C" fn(Class, *mut *mut c_void) -> Method;
+type FnMethodGetName = unsafe extern "C" fn(Method) -> *const c_char;
+type FnMethodGetParamCount = unsafe extern "C" fn(Method) -> u32;
+type FnMethodGetParam = unsafe extern "C" fn(Method, u32) -> Il2CppType;
+type FnTypeGetName = unsafe extern "C" fn(Il2CppType) -> *mut c_char;
+type FnClassGetFieldFromName = unsafe extern "C" fn(Class, *const c_char) -> Field;
+type FnFieldGetOffset = unsafe extern "C" fn(Field) -> usize;
+type FnFieldGetFlags = unsafe extern "C" fn(Field) -> i32;
+type FnFieldStaticGetValue = unsafe extern "C" fn(Field, *mut c_void);
+type FnFieldStaticSetValue = unsafe extern "C" fn(Field, *mut c_void);
+type FnRuntimeClassInit = unsafe extern "C" fn(Class);
+type FnRuntimeInvoke = unsafe extern "C" fn(Method, Object, *mut *mut c_void, *mut Object) -> Object;
+type FnObjectNew = unsafe extern "C" fn(Class) -> Object;
+type FnClassFromType = unsafe extern "C" fn(Il2CppType) -> Class;
+
+struct Api {
+    domain_get: FnDomainGet,
+    thread_attach: FnThreadAttach,
+    thread_detach: FnThreadDetach,
+    domain_get_assemblies: FnDomainGetAssemblies,
+    assembly_get_image: FnAssemblyGetImage,
+    class_from_name: FnClassFromName,
+    class_get_name: FnClassGetName,
+    class_get_nested_types: Option<FnClassGetNestedTypes>,
+    class_get_method_from_name: FnClassGetMethodFromName,
+    class_get_methods: FnClassGetMethods,
+    method_get_name: FnMethodGetName,
+    method_get_param_count: FnMethodGetParamCount,
+    method_get_param: Option<FnMethodGetParam>,
+    type_get_name: Option<FnTypeGetName>,
+    class_get_field_from_name: FnClassGetFieldFromName,
+    field_get_offset: FnFieldGetOffset,
+    field_get_flags: Option<FnFieldGetFlags>,
+    field_static_get_value: Option<FnFieldStaticGetValue>,
+    field_static_set_value: Option<FnFieldStaticSetValue>,
+    runtime_class_init: Option<FnRuntimeClassInit>,
+    runtime_invoke: Option<FnRuntimeInvoke>,
+    object_new: Option<FnObjectNew>,
+    class_from_type: Option<FnClassFromType>,
+}
+
+impl Api {
+    unsafe fn load(m: HMODULE) -> Result<Self, &'static str> {
+        Ok(Self {
+            domain_get: sym(m, b"il2cpp_domain_get\0").ok_or("missing il2cpp_domain_get")?,
+            thread_attach: sym(m, b"il2cpp_thread_attach\0").ok_or("missing il2cpp_thread_attach")?,
+            thread_detach: sym(m, b"il2cpp_thread_detach\0").ok_or("missing il2cpp_thread_detach")?,
+            domain_get_assemblies: sym(m, b"il2cpp_domain_get_assemblies\0").ok_or("missing il2cpp_domain_get_assemblies")?,
+            assembly_get_image: sym(m, b"il2cpp_assembly_get_image\0").ok_or("missing il2cpp_assembly_get_image")?,
+            class_from_name: sym(m, b"il2cpp_class_from_name\0").ok_or("missing il2cpp_class_from_name")?,
+            class_get_name: sym(m, b"il2cpp_class_get_name\0").ok_or("missing il2cpp_class_get_name")?,
+            class_get_nested_types: sym(m, b"il2cpp_class_get_nested_types\0"),
+            class_get_method_from_name: sym(m, b"il2cpp_class_get_method_from_name\0").ok_or("missing il2cpp_class_get_method_from_name")?,
+            class_get_methods: sym(m, b"il2cpp_class_get_methods\0").ok_or("missing il2cpp_class_get_methods")?,
+            method_get_name: sym(m, b"il2cpp_method_get_name\0").ok_or("missing il2cpp_method_get_name")?,
+            method_get_param_count: sym(m, b"il2cpp_method_get_param_count\0").ok_or("missing il2cpp_method_get_param_count")?,
+            method_get_param: sym(m, b"il2cpp_method_get_param\0"),
+            type_get_name: sym(m, b"il2cpp_type_get_name\0"),
+            class_get_field_from_name: sym(m, b"il2cpp_class_get_field_from_name\0").ok_or("missing il2cpp_class_get_field_from_name")?,
+            field_get_offset: sym(m, b"il2cpp_field_get_offset\0").ok_or("missing il2cpp_field_get_offset")?,
+            field_get_flags: sym(m, b"il2cpp_field_get_flags\0"),
+            field_static_get_value: sym(m, b"il2cpp_field_static_get_value\0"),
+            field_static_set_value: sym(m, b"il2cpp_field_static_set_value\0"),
+            runtime_class_init: sym(m, b"il2cpp_runtime_class_init\0"),
+            runtime_invoke: sym(m, b"il2cpp_runtime_invoke\0"),
+            object_new: sym(m, b"il2cpp_object_new\0"),
+            class_from_type: sym(m, b"il2cpp_class_from_type\0"),
+        })
+    }
+
+    unsafe fn find_class(&self, dom: Domain, ns: &str, name: &str) -> Class {
+        let Ok(c_ns) = CString::new(ns) else { return std::ptr::null_mut() };
+        let Ok(c_nm) = CString::new(name) else { return std::ptr::null_mut() };
+        let mut n_asm: usize = 0;
+        let asms = (self.domain_get_assemblies)(dom, &mut n_asm);
+        if asms.is_null() {
+            return std::ptr::null_mut();
+        }
+        for i in 0..n_asm {
+            let asm = *asms.add(i);
+            if asm.is_null() {
+                continue;
+            }
+            let img = (self.assembly_get_image)(asm);
+            if img.is_null() {
+                continue;
+            }
+            let k = (self.class_from_name)(img, c_ns.as_ptr(), c_nm.as_ptr());
+            if !k.is_null() {
+                return k;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    unsafe fn find_nested_class(&self, parent: Class, name: &str) -> Class {
+        if parent.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Some(get_nested) = self.class_get_nested_types else {
+            return std::ptr::null_mut();
+        };
+        let mut iter: *mut c_void = std::ptr::null_mut();
+        loop {
+            let nested = get_nested(parent, &mut iter);
+            if nested.is_null() {
+                break;
+            }
+            if cstr((self.class_get_name)(nested)) == name {
+                return nested;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    unsafe fn method(&self, k: Class, name: &str, argc: i32) -> Method {
+        if k.is_null() {
+            return std::ptr::null();
+        }
+        let Ok(c_nm) = CString::new(name) else { return std::ptr::null() };
+        (self.class_get_method_from_name)(k, c_nm.as_ptr(), argc)
+    }
+
+    unsafe fn method_ptr(&self, k: Class, name: &str, argc: i32) -> *const c_void {
+        let m = self.method(k, name, argc);
+        if m.is_null() {
+            std::ptr::null()
+        } else {
+            *(m as *const *const c_void)
+        }
+    }
+
+    unsafe fn method_ptr_of(m: Method) -> *const c_void {
+        if m.is_null() {
+            std::ptr::null()
+        } else {
+            *(m as *const *const c_void)
+        }
+    }
+
+    unsafe fn find_method_param_type(&self, k: Class, name: &str, argc: u32, param_idx: u32, want_type: &str) -> Method {
+        if k.is_null() {
+            return std::ptr::null();
+        }
+        let (Some(m_param), Some(t_name)) = (self.method_get_param, self.type_get_name) else {
+            return std::ptr::null();
+        };
+        let mut iter: *mut c_void = std::ptr::null_mut();
+        loop {
+            let m = (self.class_get_methods)(k, &mut iter);
+            if m.is_null() {
+                break;
+            }
+            if cstr((self.method_get_name)(m)) != name {
+                continue;
+            }
+            if (self.method_get_param_count)(m) != argc {
+                continue;
+            }
+            let pt = m_param(m, param_idx);
+            if pt.is_null() {
+                continue;
+            }
+            let tp = t_name(pt);
+            if tp.is_null() {
+                continue;
+            }
+            if CStr::from_ptr(tp).to_string_lossy() == want_type {
+                return m;
+            }
+        }
+        std::ptr::null()
+    }
+
+    /// Returns offset only if the field exists AND is non-static (`(flags & 0x0010) == 0`).
+    unsafe fn instance_field_offset(&self, k: Class, name: &str) -> Option<usize> {
+        if k.is_null() {
+            return None;
+        }
+        let Ok(c_nm) = CString::new(name) else { return None };
+        let f = (self.class_get_field_from_name)(k, c_nm.as_ptr());
+        if f.is_null() {
+            return None;
+        }
+        if let Some(get_flags) = self.field_get_flags {
+            let flags = get_flags(f);
+            // 0x0010 = FIELD_ATTRIBUTE_STATIC
+            if (flags & 0x0010) != 0 {
+                log(&format!("field {name} is static (flags=0x{flags:x}), skipping instance offset"));
+                return None;
+            }
+        }
+        Some((self.field_get_offset)(f))
+    }
+}
+
+#[inline]
+fn portrait_active() -> bool {
+    PORTRAIT_ENABLED.load(Ordering::Relaxed) && IS_VERTICAL.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn target_portrait_aspect() -> f32 {
+    if USE_9_16.load(Ordering::Relaxed) {
+        9.0 / 16.0
+    } else {
+        0.75
+    }
+}
+
+#[inline]
+fn portrait_rt_width() -> f32 {
+    if USE_9_16.load(Ordering::Relaxed) {
+        1080.0
+    } else {
+        1440.0
+    }
+}
+
+unsafe fn read_screen_is_vertical() -> bool {
+    if let Some(h) = HANDLES.get() {
+        if let Some(get_static) = h.field_static_get_value {
+            if !h.f_screen_is_vertical.is_null() {
+                let mut v = false;
+                get_static(h.f_screen_is_vertical, &mut v as *mut bool as *mut c_void);
+                return v;
+            }
+        }
+    }
+    IS_VERTICAL.load(Ordering::Relaxed)
+}
+
+unsafe fn call_adjust_safe_area(ui: *mut c_void) {
+    if ui.is_null() {
+        return;
+    }
+    let Some(h) = HANDLES.get() else { return };
+    let Some(adj) = h.ui_adjust_safe_area_fn else { return };
+    if IN_ADJUST_SAFE_AREA.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    adj(ui, h.ui_adjust_safe_area_m);
+    IN_ADJUST_SAFE_AREA.store(false, Ordering::SeqCst);
+}
+
+unsafe fn query_screen_size(h: &RuntimeHandles) -> (i32, i32) {
+    let w = (h.screen_get_width_fn)(h.screen_get_width_m);
+    let hh = (h.screen_get_height_fn)(h.screen_get_height_m);
+    (w, hh)
+}
+
+unsafe fn compute_portrait_size() -> (i32, i32) {
+    let mut work = WinRect::default();
+    let ok = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut WinRect as *mut c_void, 0);
+    let work_h = if ok != 0 {
+        (work.bottom - work.top).max(600)
+    } else {
+        1040
+    };
+    let h = (((work_h as f32) * 0.88) as i32).clamp(640, 1080) & !3;
+    let w = (((h as f32) * target_portrait_aspect()) as i32).clamp(360, 1080) & !3;
+    (w, h)
+}
+
+unsafe fn set_prevent_reshape(val: bool) {
+    let Some(h) = HANDLES.get() else { return };
+    if let Some(d) = H_SET_PREVENT_RESHAPE.get() {
+        d.call(val, h.set_prevent_reshape_m);
+    } else if let Some(f) = h.set_prevent_reshape_fn {
+        f(val, h.set_prevent_reshape_m);
+    }
+}
+
+unsafe fn apply_window_size(want_portrait: bool) {
+    let Some(h) = HANDLES.get() else { return };
+    let Some(set_res) = h.screen_set_res_fn else { return };
+
+    set_prevent_reshape(want_portrait);
+
+    let (uw, uh) = query_screen_size(h);
+    if !want_portrait {
+        if uw >= 960 && uh >= 540 && uw > uh {
+            SAVED_LANDSCAPE_W.store(uw, Ordering::Relaxed);
+            SAVED_LANDSCAPE_H.store(uh, Ordering::Relaxed);
+            return;
+        }
+        if uw > uh && uw >= 640 && uh >= 360 {
+            return;
+        }
+        let lw = SAVED_LANDSCAPE_W.load(Ordering::Relaxed).max(640);
+        let lh = SAVED_LANDSCAPE_H.load(Ordering::Relaxed).max(360);
+        if (uw, uh) != (lw, lh) {
+            log(&format!("apply_window_size(landscape): ({uw}x{uh}) -> ({lw}x{lh})"));
+            set_res(lw, lh, false, h.screen_set_res_m);
+        }
+    } else {
+        if uw >= 960 && uh >= 540 && uw > uh {
+            SAVED_LANDSCAPE_W.store(uw, Ordering::Relaxed);
+            SAVED_LANDSCAPE_H.store(uh, Ordering::Relaxed);
+        }
+        let (pw, ph) = compute_portrait_size();
+        if pw >= 360 && ph >= 480 && (uw, uh) != (pw, ph) {
+            log(&format!(
+                "apply_window_size(portrait {}): ({uw}x{uh}) -> ({pw}x{ph})",
+                if USE_9_16.load(Ordering::Relaxed) { "9:16" } else { "3:4" }
+            ));
+            set_res(pw, ph, false, h.screen_set_res_m);
+        }
+    }
+}
+
+unsafe fn read_rect(obj: *mut c_void, off: Option<usize>) -> Option<Rect> {
+    let o = off?;
+    Some(*((obj as *const u8).add(o) as *const Rect))
+}
+
+unsafe fn write_rect(obj: *mut c_void, off: Option<usize>, r: Rect) {
+    if let Some(o) = off {
+        *((obj as *mut u8).add(o) as *mut Rect) = r;
+    }
+}
+
+unsafe fn set_uidata_blit_cams_enabled(h: &RuntimeHandles, steam_ui: *mut c_void, enabled: bool) {
+    let (Some(arr_off), Some(cam_off), Some(set_en)) =
+        (h.off_steam_tex_arr, h.off_uidata_blit_cam, h.beh_set_enabled_fn)
+    else {
+        return;
+    };
+    let arr = *((steam_ui as *const u8).add(arr_off) as *const *mut c_void);
+    if arr.is_null() {
+        return;
+    }
+    let len = (*((arr as *const u8).add(0x18) as *const usize)).min(4);
+    for i in 0..len {
+        let uidata = *((arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
+        if uidata.is_null() {
+            continue;
+        }
+        let cam = *((uidata as *const u8).add(cam_off) as *const *mut c_void);
+        if !cam.is_null() {
+            set_en(cam, enabled, h.beh_set_enabled_m);
+        }
+    }
+}
+
+unsafe fn compute_portrait_center_rect(h: &RuntimeHandles) -> (Rect, i32, i32) {
+    let (uw, uh) = query_screen_size(h);
+    let eff_aspect = if uw > 0 && uh > 0 && uw < uh {
+        (uw as f32) / (uh as f32)
+    } else {
+        target_portrait_aspect()
+    };
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1920.0 / eff_aspect,
+    };
+    (rect, uw, uh)
+}
+
+unsafe fn apply_ui_state(ui: *mut c_void, want_portrait: bool) {
+    if ui.is_null() {
+        return;
+    }
+    let Some(h) = HANDLES.get() else { return };
+
+    let orig = ORIG_RECTS.get_or_init(|| {
+        let o = OrigRects {
+            left: read_rect(ui, h.off_ui_left_rect),
+            center: read_rect(ui, h.off_ui_center_rect),
+            right: read_rect(ui, h.off_ui_right_rect),
+            full: read_rect(ui, h.off_ui_full_rect),
+        };
+        log(&format!("captured orig UIManager rects: {o:?}"));
+        o
+    });
+
+    if want_portrait {
+        let zero = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+        let (center_px, _uw, _uh) = compute_portrait_center_rect(h);
+        let full_uv = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+        write_rect(ui, h.off_ui_left_rect, zero);
+        write_rect(ui, h.off_ui_right_rect, zero);
+        write_rect(ui, h.off_ui_center_rect, center_px);
+
+        if let (Some(cam_off), Some(set_rect)) = (h.off_ui_blit_cam, h.cam_set_rect_fn) {
+            let cam = *((ui as *const u8).add(cam_off) as *const *mut c_void);
+            if !cam.is_null() {
+                set_rect(cam, &full_uv, h.cam_set_rect_m);
+            }
+        }
+
+        if let Some(steam_off) = h.off_ui_steam {
+            let steam_ui = *((ui as *const u8).add(steam_off) as *const *mut c_void);
+            if !steam_ui.is_null() {
+                if let Some(dis) = h.steam_disable_cam_fn {
+                    dis(steam_ui, h.steam_disable_cam_m);
+                }
+                set_uidata_blit_cams_enabled(h, steam_ui, false);
+            }
+        }
+        sync_portrait_buttons(ui, true);
+    } else {
+        if let Some(r) = orig.left {
+            write_rect(ui, h.off_ui_left_rect, r);
+        }
+        if let Some(r) = orig.center {
+            write_rect(ui, h.off_ui_center_rect, r);
+        }
+        if let Some(r) = orig.right {
+            write_rect(ui, h.off_ui_right_rect, r);
+        }
+        if let Some(steam_off) = h.off_ui_steam {
+            let steam_ui = *((ui as *const u8).add(steam_off) as *const *mut c_void);
+            if !steam_ui.is_null() && IS_VERTICAL.load(Ordering::Relaxed) {
+                set_uidata_blit_cams_enabled(h, steam_ui, true);
+                if let Some(d) = H_SET_BLIT_RECT.get() {
+                    d.call(ui, 1, std::ptr::null()); // ScreenOrientation.Portrait
+                }
+                if let Some(create_rt) = h.ui_create_rt_fn {
+                    create_rt(ui, h.ui_create_rt_m);
+                }
+            }
+        }
+        sync_portrait_buttons(ui, false);
+    }
+}
+
+unsafe fn read_ui_texture_size(ui: *mut c_void) -> Option<(i32, i32)> {
+    let h = HANDLES.get()?;
+    if ui.is_null() {
+        return None;
+    }
+    let (tex_off, inv) = (h.off_ui_texture?, h.runtime_invoke?);
+    let tex = *((ui as *const u8).add(tex_off) as *const *mut c_void);
+    if tex.is_null() || h.tex_get_width_m.is_null() || h.tex_get_height_m.is_null() {
+        return None;
+    }
+    let mut exc_w: Object = std::ptr::null_mut();
+    let mut exc_h: Object = std::ptr::null_mut();
+    let ow = inv(h.tex_get_width_m, tex, std::ptr::null_mut(), &mut exc_w);
+    let oh = inv(h.tex_get_height_m, tex, std::ptr::null_mut(), &mut exc_h);
+    if !ow.is_null() && exc_w.is_null() && !oh.is_null() && exc_h.is_null() {
+        let tw = *((ow as *const u8).add(0x10) as *const i32);
+        let th = *((oh as *const u8).add(0x10) as *const i32);
+        Some((tw, th))
+    } else {
+        None
+    }
+}
+
+unsafe fn is_unity_alive(obj: *mut c_void) -> bool {
+    !obj.is_null() && *((obj as *const u8).add(0x10) as *const usize) != 0
+}
+
+unsafe fn set_component_go_active(h: &RuntimeHandles, comp: *mut c_void, active: bool) -> bool {
+    if !is_unity_alive(comp) {
+        return false;
+    }
+    let (Some(get_go), Some(set_act)) = (h.comp_get_go_fn, h.go_set_active_fn) else {
+        return false;
+    };
+    let go = get_go(comp, h.comp_get_go_m);
+    if !is_unity_alive(go) {
+        return false;
+    }
+    set_act(go, active, h.go_set_active_m);
+    true
+}
+
+unsafe fn get_component_active_self(h: &RuntimeHandles, comp: *mut c_void) -> String {
+    if !is_unity_alive(comp) {
+        return "dead".to_string();
+    }
+    match (h.comp_get_go_fn, h.go_active_self_fn) {
+        (Some(get_go), Some(get_act)) => {
+            let go = get_go(comp, h.comp_get_go_m);
+            if !is_unity_alive(go) {
+                "go_null".to_string()
+            } else {
+                format!("{}", get_act(go, h.go_active_self_m))
+            }
+        }
+        _ => "?".to_string(),
+    }
+}
+
+unsafe fn set_selectable_interactable(h: &RuntimeHandles, comp: *mut c_void, val: bool) {
+    if !is_unity_alive(comp) {
+        return;
+    }
+    if let Some(f) = h.sel_set_interactable_fn {
+        f(comp, val, h.sel_set_interactable_m);
+    }
+}
+
+unsafe fn wire_button_on_click(
+    h: &RuntimeHandles,
+    btn: *mut c_void,
+    target: *mut c_void,
+    target_method: Method,
+    label: &str,
+) -> bool {
+    if !is_unity_alive(btn)
+        || !is_unity_alive(target)
+        || target_method.is_null()
+        || h.k_btn_callback.is_null()
+    {
+        return false;
+    }
+    let (Some(obj_new), Some(ctor), Some(set_click)) =
+        (h.object_new, h.callback_ctor_fn, h.btn_set_on_click_fn)
+    else {
+        return false;
+    };
+    let action = obj_new(h.k_btn_callback);
+    if action.is_null() {
+        return false;
+    }
+    ctor(action, target, target_method, h.callback_ctor_m);
+    set_click(btn, action, h.btn_set_on_click_m);
+    log(&format!("wired {label}: btn={btn:p} target={target:p}"));
+    true
+}
+
+unsafe fn sync_portrait_buttons(ui: *mut c_void, want_portrait: bool) {
+    if ui.is_null() {
+        return;
+    }
+    let Some(h) = HANDLES.get() else { return };
+
+    // Header._menuButton (always read via GC-rooted UIManager field)
+    if let (Some(off_hdr), Some(off_btn)) = (h.off_ui_header, h.off_hdr_menu_btn) {
+        let hdr = *((ui as *const u8).add(off_hdr) as *const *mut c_void);
+        if is_unity_alive(hdr) {
+            let btn = *((hdr as *const u8).add(off_btn) as *const *mut c_void);
+            if want_portrait && WIRED_HEADER.load(Ordering::Relaxed) != hdr as usize {
+                if wire_button_on_click(
+                    h,
+                    btn,
+                    hdr,
+                    h.m_hdr_on_click_menu,
+                    "Header._menuButton -> OnClickMenuButton",
+                ) {
+                    WIRED_HEADER.store(hdr as usize, Ordering::Relaxed);
+                }
+            }
+            set_component_go_active(h, btn, want_portrait);
+        }
+    }
+
+    // PartsSingleModeCommonFooter._logButton (+ wire _menuButton)
+    if let (Some(off_smf), Some(off_log)) = (h.off_ui_sm_footer, h.off_smf_log_btn) {
+        let smf = *((ui as *const u8).add(off_smf) as *const *mut c_void);
+        if is_unity_alive(smf) {
+            let log_btn = *((smf as *const u8).add(off_log) as *const *mut c_void);
+            if want_portrait && WIRED_SM_FOOTER.load(Ordering::Relaxed) != smf as usize {
+                let wired_log = wire_button_on_click(
+                    h,
+                    log_btn,
+                    smf,
+                    h.m_smf_on_click_log,
+                    "PartsSingleModeCommonFooter._logButton -> OnClickLog",
+                );
+                if let Some(off_menu) = h.off_smf_menu_btn {
+                    let menu_btn = *((smf as *const u8).add(off_menu) as *const *mut c_void);
+                    wire_button_on_click(
+                        h,
+                        menu_btn,
+                        smf,
+                        h.m_smf_on_click_menu,
+                        "PartsSingleModeCommonFooter._menuButton -> OnClickMenu",
+                    );
+                }
+                if wired_log {
+                    WIRED_SM_FOOTER.store(smf as usize, Ordering::Relaxed);
+                }
+            }
+            set_component_go_active(h, log_btn, want_portrait);
+        }
+    }
+}
+
+unsafe fn enforce_portrait_buttons(ui: *mut c_void) {
+    if ui.is_null() {
+        return;
+    }
+    let Some(h) = HANDLES.get() else { return };
+
+    // Header._menuButton
+    if let (Some(off_hdr), Some(off_btn)) = (h.off_ui_header, h.off_hdr_menu_btn) {
+        let hdr = *((ui as *const u8).add(off_hdr) as *const *mut c_void);
+        if is_unity_alive(hdr) {
+            let btn = *((hdr as *const u8).add(off_btn) as *const *mut c_void);
+            if WIRED_HEADER.load(Ordering::Relaxed) != hdr as usize {
+                if wire_button_on_click(
+                    h,
+                    btn,
+                    hdr,
+                    h.m_hdr_on_click_menu,
+                    "Header._menuButton -> OnClickMenuButton",
+                ) {
+                    WIRED_HEADER.store(hdr as usize, Ordering::Relaxed);
+                }
+            }
+            if is_unity_alive(btn) {
+                if let (Some(get_go), Some(get_act)) = (h.comp_get_go_fn, h.go_active_self_fn) {
+                    let go = get_go(btn, h.comp_get_go_m);
+                    if is_unity_alive(go) && !get_act(go, h.go_active_self_m) {
+                        if set_component_go_active(h, btn, true) {
+                            log("enforce: re-enabled Header._menuButton");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // PartsSingleModeCommonFooter._logButton (+ wire _menuButton)
+    if let (Some(off_smf), Some(off_log)) = (h.off_ui_sm_footer, h.off_smf_log_btn) {
+        let smf = *((ui as *const u8).add(off_smf) as *const *mut c_void);
+        if is_unity_alive(smf) {
+            let log_btn = *((smf as *const u8).add(off_log) as *const *mut c_void);
+            if WIRED_SM_FOOTER.load(Ordering::Relaxed) != smf as usize {
+                let wired_log = wire_button_on_click(
+                    h,
+                    log_btn,
+                    smf,
+                    h.m_smf_on_click_log,
+                    "PartsSingleModeCommonFooter._logButton -> OnClickLog",
+                );
+                if let Some(off_menu) = h.off_smf_menu_btn {
+                    let menu_btn = *((smf as *const u8).add(off_menu) as *const *mut c_void);
+                    wire_button_on_click(
+                        h,
+                        menu_btn,
+                        smf,
+                        h.m_smf_on_click_menu,
+                        "PartsSingleModeCommonFooter._menuButton -> OnClickMenu",
+                    );
+                }
+                if wired_log {
+                    WIRED_SM_FOOTER.store(smf as usize, Ordering::Relaxed);
+                }
+            }
+            if is_unity_alive(log_btn) {
+                if let (Some(get_go), Some(get_act)) = (h.comp_get_go_fn, h.go_active_self_fn) {
+                    let go = get_go(log_btn, h.comp_get_go_m);
+                    if is_unity_alive(go) && !get_act(go, h.go_active_self_m) {
+                        if set_component_go_active(h, log_btn, true) {
+                            log("enforce: re-enabled PartsSingleModeCommonFooter._logButton");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe fn close_steam_dialog_if_alive(ui: *mut c_void) {
+    if ui.is_null() {
+        return;
+    }
+    let Some(h) = HANDLES.get() else { return };
+    if let (Some(steam_off), Some(close_fn)) = (h.off_ui_steam, h.steam_close_dialog_fn) {
+        let steam_ui = *((ui as *const u8).add(steam_off) as *const *mut c_void);
+        if is_unity_alive(steam_ui) {
+            close_fn(steam_ui, h.steam_close_dialog_m);
+        }
+    }
+}
+
+unsafe fn restore_steam_band_if_alive(ui: *mut c_void) {
+    if ui.is_null() {
+        return;
+    }
+    let Some(h) = HANDLES.get() else { return };
+    if let (Some(steam_off), Some(restore_fn)) = (h.off_ui_steam, h.steam_restore_band_fn) {
+        let steam_ui = *((ui as *const u8).add(steam_off) as *const *mut c_void);
+        if is_unity_alive(steam_ui) {
+            restore_fn(steam_ui, h.steam_restore_band_m);
+        }
+    }
+}
+
+unsafe fn log_ui_texture_and_rect(ui: *mut c_void, tag: &str) -> Option<(i32, i32)> {
+    let Some(h) = HANDLES.get() else { return None };
+    if ui.is_null() {
+        return None;
+    }
+
+    let tex_sz = read_ui_texture_size(ui);
+    let tex_info = match tex_sz {
+        Some((tw, th)) => format!("{tw}x{th}"),
+        None => String::from("null"),
+    };
+
+    let mut rect_info = String::from("null");
+    if let (Some(cam_off), Some(get_rect)) = (h.off_ui_blit_cam, h.cam_get_rect_fn) {
+        let cam = *((ui as *const u8).add(cam_off) as *const *mut c_void);
+        if !cam.is_null() {
+            let mut r = Rect::default();
+            get_rect(cam, &mut r, h.cam_get_rect_m);
+            rect_info = format!("({:.3}, {:.3}, {:.3}, {:.3})", r.x, r.y, r.w, r.h);
+        }
+    }
+
+    log(&format!("{tag}: _uiTexture={tex_info} blitCam.rect={rect_info}"));
+    tex_sz
+}
+
+// ============================================================================
+// Hooks
+// ============================================================================
+
+unsafe extern "C" fn hk_set_blit_rect(this_ui: *mut c_void, orientation: i32, method: *const c_void) {
+    LAST_UI_MANAGER.store(this_ui as usize, Ordering::Relaxed);
+    // UnityEngine.ScreenOrientation: 0=Unknown, 1=Portrait, 2=PortraitUpsideDown, 3=LandscapeLeft, 4=LandscapeRight
+    let is_vertical = orientation == 1 || orientation == 2;
+    let prev_v = IS_VERTICAL.swap(is_vertical, Ordering::SeqCst);
+    let enabled = PORTRAIT_ENABLED.load(Ordering::Relaxed);
+    let want_portrait = enabled && is_vertical;
+    log(&format!(
+        "SetUiToFrameBufferBlitCameraRect(orientation={orientation} -> is_vertical={is_vertical}) prev={prev_v} portrait_enabled={enabled} -> want_portrait={want_portrait}"
+    ));
+
+    set_prevent_reshape(want_portrait);
+
+    if want_portrait {
+        if !prev_v {
+            close_steam_dialog_if_alive(this_ui);
+        }
+        apply_ui_state(this_ui, true);
+        if let Some(d) = H_SET_BLIT_RECT.get() {
+            d.call(this_ui, 3, method); // ScreenOrientation.LandscapeLeft (never 0/Unknown!)
+        }
+        apply_ui_state(this_ui, true);
+        sync_portrait_buttons(this_ui, true);
+    } else {
+        apply_ui_state(this_ui, false);
+        if let Some(d) = H_SET_BLIT_RECT.get() {
+            d.call(this_ui, orientation, method);
+        }
+    }
+
+    if prev_v != is_vertical || want_portrait {
+        apply_window_size(want_portrait);
+    }
+}
+
+unsafe extern "C" fn hk_create_rt(this_ui: *mut c_void, method: *const c_void) {
+    LAST_UI_MANAGER.store(this_ui as usize, Ordering::Relaxed);
+    if portrait_active() {
+        if let Some(h) = HANDLES.get() {
+            let (rect, uw, uh) = compute_portrait_center_rect(h);
+            log(&format!(
+                "CreateRenderTextureFromScreen pre-apply: screen={uw}x{uh} CENTER_RECT=({:.1}, {:.1}, {:.1}, {:.1})",
+                rect.x, rect.y, rect.w, rect.h
+            ));
+        }
+        apply_ui_state(this_ui, true);
+    }
+    if let Some(d) = H_CREATE_RT.get() {
+        d.call(this_ui, method);
+    }
+    let tex_sz = log_ui_texture_and_rect(this_ui, "CreateRenderTextureFromScreen");
+    if portrait_active() {
+        apply_ui_state(this_ui, true);
+        if let Some((tw, _th)) = tex_sz {
+            let prev = LAST_RT_W.swap(tw, Ordering::Relaxed);
+            if prev != tw {
+                log(&format!("RT width changed {prev} -> {tw}; calling UIManager.AdjustSafeArea"));
+                call_adjust_safe_area(this_ui);
+            }
+        }
+    } else if let Some((tw, _th)) = tex_sz {
+        LAST_RT_W.store(tw, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn hk_uidata_set_enable(this_data: *mut c_void, enable: bool, method: *const c_void) {
+    let eff = if portrait_active() { false } else { enable };
+    if let Some(d) = H_UIDATA_SET_ENABLE.get() {
+        d.call(this_data, eff, method);
+    }
+}
+
+// PURE REPLACEMENT — never calls trampoline!
+unsafe extern "C" fn hk_get_touch_cam_type(pos_x: f32, _method: *const c_void) -> i32 {
+    if portrait_active() {
+        return 3; // CameraType.Center
+    }
+    let w = HANDLES
+        .get()
+        .map(|h| query_screen_size(h).0 as f32)
+        .unwrap_or(1920.0);
+    let left_w = w * (148.0 / 1920.0);
+    let center_w = w * (810.0 / 1920.0);
+    if pos_x <= left_w {
+        1
+    } else if pos_x <= left_w + center_w {
+        3
+    } else {
+        2
+    }
+}
+
+unsafe extern "C" fn hk_get_touch_offset_x(cam_type: i32, method: *const c_void) -> f32 {
+    if portrait_active() {
+        return 0.0;
+    }
+    if let Some(d) = H_GET_TOUCH_OFFSET_X.get() {
+        d.call(cam_type, method)
+    } else {
+        0.0
+    }
+}
+
+unsafe extern "C" fn hk_keep_aspect(w: f32, h: f32, method: *const c_void) {
+    if portrait_active() {
+        return;
+    }
+    if let Some(d) = H_KEEP_ASPECT.get() {
+        d.call(w, h, method);
+    }
+}
+
+unsafe extern "C" fn hk_set_prevent_reshape(val: bool, method: *const c_void) {
+    let eff = if portrait_active() { true } else { val };
+    if let Some(d) = H_SET_PREVENT_RESHAPE.get() {
+        d.call(eff, method);
+    }
+}
+
+unsafe extern "C" fn hk_wndproc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    method: *const c_void,
+) -> isize {
+    if hwnd != 0 {
+        GAME_HWND.store(hwnd, Ordering::Relaxed);
+    }
+
+    if msg == WM_APP_TICK {
+        if portrait_active() {
+            let ui = LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void;
+            if !ui.is_null() {
+                enforce_portrait_buttons(ui);
+            }
+        }
+        return 0;
+    }
+
+    if msg == WM_APP_APPLY {
+        let want_portrait = portrait_active();
+        log(&format!("WM_APP_APPLY: want_portrait={want_portrait}"));
+        set_prevent_reshape(want_portrait);
+        apply_window_size(want_portrait);
+        let ui = LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void;
+        if !ui.is_null() {
+            if want_portrait {
+                close_steam_dialog_if_alive(ui);
+            }
+            apply_ui_state(ui, want_portrait);
+            if let Some(h) = HANDLES.get() {
+                if let Some(create_rt) = h.ui_create_rt_fn {
+                    create_rt(ui, h.ui_create_rt_m);
+                }
+            }
+            call_adjust_safe_area(ui);
+            if !want_portrait && IS_VERTICAL.load(Ordering::Relaxed) {
+                restore_steam_band_if_alive(ui);
+            }
+        }
+        return 0;
+    }
+
+    if msg == WM_SIZING && portrait_active() && lparam != 0 {
+        let r = &mut *(lparam as *mut WinRect);
+        let mut wr = WinRect::default();
+        let mut cr = WinRect::default();
+        let (dw, dh) = if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
+            ((wr.right - wr.left) - (cr.right - cr.left), (wr.bottom - wr.top) - (cr.bottom - cr.top))
+        } else {
+            (0, 0)
+        };
+        let aspect = target_portrait_aspect();
+        let min_cw = 360.0f32;
+        let min_ch = 480.0f32;
+        let cw = ((r.right - r.left) - dw) as f32;
+        let ch = ((r.bottom - r.top) - dh) as f32;
+
+        match wparam {
+            WMSZ_LEFT | WMSZ_RIGHT => {
+                let ncw = cw.max(min_cw);
+                let nch = (ncw / aspect).max(min_ch);
+                let ncw = (nch * aspect).max(min_cw);
+                let nw = (ncw.round() as i32) + dw;
+                let nh = (nch.round() as i32) + dh;
+                if wparam == WMSZ_LEFT {
+                    r.left = r.right - nw;
+                } else {
+                    r.right = r.left + nw;
+                }
+                r.bottom = r.top + nh;
+            }
+            WMSZ_TOP | WMSZ_BOTTOM => {
+                let nch = ch.max(min_ch);
+                let ncw = (nch * aspect).max(min_cw);
+                let nw = (ncw.round() as i32) + dw;
+                let nh = (nch.round() as i32) + dh;
+                if wparam == WMSZ_TOP {
+                    r.top = r.bottom - nh;
+                } else {
+                    r.bottom = r.top + nh;
+                }
+                r.right = r.left + nw;
+            }
+            WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
+                let nch = ch.max(min_ch);
+                let ncw = (nch * aspect).max(min_cw);
+                let nw = (ncw.round() as i32) + dw;
+                let nh = (nch.round() as i32) + dh;
+                if wparam == WMSZ_TOPLEFT || wparam == WMSZ_BOTTOMLEFT {
+                    r.left = r.right - nw;
+                } else {
+                    r.right = r.left + nw;
+                }
+                if wparam == WMSZ_TOPLEFT || wparam == WMSZ_TOPRIGHT {
+                    r.top = r.bottom - nh;
+                } else {
+                    r.bottom = r.top + nh;
+                }
+            }
+            _ => {}
+        }
+        return 1;
+    }
+
+    if let Some(d) = H_WNDPROC.get() {
+        d.call(hwnd, msg, wparam, lparam, method)
+    } else {
+        0
+    }
+}
+
+unsafe extern "C" fn hk_push_steam_dialog(
+    this_mgr: *mut c_void,
+    dialog_data: *mut c_void,
+    method: *const c_void,
+) -> bool {
+    log(&format!(
+        "DialogManager.PushSteamDialogSequence called (portrait_active={})",
+        portrait_active()
+    ));
+    if let Some(d) = H_PUSH_STEAM_DIALOG.get() {
+        d.call(this_mgr, dialog_data, method)
+    } else {
+        false
+    }
+}
+
+unsafe extern "C" fn hk_adjust_split_touch(pos: *mut Vec2, method: *const c_void) -> i32 {
+    if portrait_active() && !pos.is_null() {
+        if let Some(h) = HANDLES.get() {
+            let (uw, uh) = query_screen_size(h);
+            if uw > 0 && uh > 0 {
+                let p = &mut *pos;
+                let rt_w = portrait_rt_width();
+                p.x *= rt_w / (uw as f32);
+                p.y *= 1920.0 / (uh as f32);
+                return 3; // CameraType.Center
+            }
+        }
+    }
+    if let Some(d) = H_ADJUST_SPLIT_TOUCH.get() {
+        d.call(pos, method)
+    } else {
+        3
+    }
+}
+
+unsafe extern "C" fn hk_gallop_mouse_pos(out: *mut Vec3, method: *const c_void) -> *mut Vec3 {
+    let ret = if let Some(d) = H_GALLOP_MOUSE_POS.get() {
+        d.call(out, method)
+    } else {
+        out
+    };
+    if portrait_active() && !out.is_null() {
+        if let Some(h) = HANDLES.get() {
+            let (uw, uh) = query_screen_size(h);
+            if uw > 0 && uh > 0 {
+                let rt_w = portrait_rt_width();
+                (*out).x *= (rt_w / 1920.0) * (uh as f32) / (uw as f32);
+            }
+        }
+    }
+    ret
+}
+
+// PURE REPLACEMENT — never calls trampoline!
+unsafe extern "C" fn hk_screen_get_width(_method: *const c_void) -> i32 {
+    if !read_screen_is_vertical() {
+        1920
+    } else if PORTRAIT_ENABLED.load(Ordering::Relaxed) && USE_9_16.load(Ordering::Relaxed) {
+        1080
+    } else {
+        1440
+    }
+}
+
+unsafe extern "C" fn hk_tap_adjust_touch(this_tap: *mut c_void, pos: *mut Vec3, method: *const c_void) {
+    if portrait_active() && !this_tap.is_null() && !pos.is_null() {
+        if let Some(h) = HANDLES.get() {
+            if let (
+                Some(get_raw),
+                Some(get_pw),
+                Some(get_ph),
+                Some(s2w),
+                Some(tf_inv),
+                Some(off_cam),
+                Some(off_tf),
+            ) = (
+                h.input_mouse_pos_fn,
+                h.cam_pixel_w_fn,
+                h.cam_pixel_h_fn,
+                h.cam_s2w_fn,
+                h.tf_inv_fn,
+                h.off_tap_cam,
+                h.off_tap_cam_tf,
+            ) {
+                let cam = *((this_tap as *const u8).add(off_cam) as *const *mut c_void);
+                let cam_tf = *((this_tap as *const u8).add(off_tf) as *const *mut c_void);
+                if !cam.is_null() && !cam_tf.is_null() {
+                    let mut raw = Vec3::default();
+                    get_raw(&mut raw, h.input_mouse_pos_m);
+                    let (uw, uh) = query_screen_size(h);
+                    let pw = get_pw(cam, h.cam_pixel_w_m);
+                    let ph = get_ph(cam, h.cam_pixel_h_m);
+                    if uw > 0 && uh > 0 && pw > 0 && ph > 0 {
+                        let cam_pos = Vec3 {
+                            x: raw.x * (pw as f32) / (uw as f32),
+                            y: raw.y * (ph as f32) / (uh as f32),
+                            z: 0.0,
+                        };
+                        let mut world = Vec3::default();
+                        s2w(cam, &cam_pos, 2, &mut world, h.cam_s2w_m);
+                        let mut local = Vec3::default();
+                        tf_inv(cam_tf, &world, &mut local, h.tf_inv_m);
+                        local.z = -10.0;
+                        *pos = local;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(d) = H_TAP_ADJUST_TOUCH.get() {
+        d.call(this_tap, pos, method);
+    }
+}
+
+unsafe extern "C" fn hk_header_init(this_hdr: *mut c_void, method: *const c_void) {
+    if let Some(d) = H_HEADER_INIT.get() {
+        d.call(this_hdr, method);
+    }
+    if portrait_active() && is_unity_alive(this_hdr) {
+        if let Some(h) = HANDLES.get() {
+            if let Some(off_btn) = h.off_hdr_menu_btn {
+                let btn = *((this_hdr as *const u8).add(off_btn) as *const *mut c_void);
+                if WIRED_HEADER.load(Ordering::Relaxed) != this_hdr as usize {
+                    if wire_button_on_click(
+                        h,
+                        btn,
+                        this_hdr,
+                        h.m_hdr_on_click_menu,
+                        "Header._menuButton -> OnClickMenuButton",
+                    ) {
+                        WIRED_HEADER.store(this_hdr as usize, Ordering::Relaxed);
+                    }
+                }
+                if set_component_go_active(h, btn, true) {
+                    log("Header.Initialize: enabled _menuButton");
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn hk_header_on_click_menu(this_hdr: *mut c_void, method: *const c_void) {
+    log(&format!(
+        "Header.OnClickMenuButton clicked (portrait_active={})",
+        portrait_active()
+    ));
+    if let Some(d) = H_HEADER_ON_CLICK_MENU.get() {
+        d.call(this_hdr, method);
+    }
+}
+
+unsafe extern "C" fn hk_smf_setup(this_smf: *mut c_void, method: *const c_void) {
+    if let Some(d) = H_SMF_SETUP.get() {
+        d.call(this_smf, method);
+    }
+    if portrait_active() && is_unity_alive(this_smf) {
+        if let Some(h) = HANDLES.get() {
+            if let Some(off_log) = h.off_smf_log_btn {
+                let log_btn = *((this_smf as *const u8).add(off_log) as *const *mut c_void);
+                if WIRED_SM_FOOTER.load(Ordering::Relaxed) != this_smf as usize {
+                    let wired_log = wire_button_on_click(
+                        h,
+                        log_btn,
+                        this_smf,
+                        h.m_smf_on_click_log,
+                        "PartsSingleModeCommonFooter._logButton -> OnClickLog",
+                    );
+                    if let Some(off_menu) = h.off_smf_menu_btn {
+                        let menu_btn = *((this_smf as *const u8).add(off_menu) as *const *mut c_void);
+                        wire_button_on_click(
+                            h,
+                            menu_btn,
+                            this_smf,
+                            h.m_smf_on_click_menu,
+                            "PartsSingleModeCommonFooter._menuButton -> OnClickMenu",
+                        );
+                    }
+                    if wired_log {
+                        WIRED_SM_FOOTER.store(this_smf as usize, Ordering::Relaxed);
+                    }
+                }
+                set_component_go_active(h, log_btn, true);
+                set_selectable_interactable(h, log_btn, true);
+                if !LOGGED_SMF_SETUP.swap(true, Ordering::Relaxed) {
+                    let menu_str = if let Some(off_menu) = h.off_smf_menu_btn {
+                        let menu_btn = *((this_smf as *const u8).add(off_menu) as *const *mut c_void);
+                        get_component_active_self(h, menu_btn)
+                    } else {
+                        "no_off".to_string()
+                    };
+                    let log_str = get_component_active_self(h, log_btn);
+                    log(&format!(
+                        "PartsSingleModeCommonFooter.Setup: _logButton.activeSelf={log_str} _menuButton.activeSelf={menu_str}"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn hk_smf_set_btn_enable(
+    this_smf: *mut c_void,
+    skip: bool,
+    shortcut: bool,
+    menu: bool,
+    log_en: bool,
+    method: *const c_void,
+) {
+    if let Some(d) = H_SMF_SET_BTN_ENABLE.get() {
+        d.call(this_smf, skip, shortcut, menu, log_en, method);
+    }
+    if portrait_active() && is_unity_alive(this_smf) {
+        if let Some(h) = HANDLES.get() {
+            if let Some(off_log) = h.off_smf_log_btn {
+                let log_btn = *((this_smf as *const u8).add(off_log) as *const *mut c_void);
+                set_selectable_interactable(h, log_btn, log_en);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn hk_home_menu_open(
+    on_close: *mut c_void,
+    on_intercept: *mut c_void,
+    stack_type: i32,
+    form_type: i32,
+    method: *const c_void,
+) {
+    if portrait_active() && stack_type == 1000 {
+        log("DialogHomeMenuMain.Open(stackType=1000) suppressed in portrait mode");
+        return;
+    }
+    let eff_form = if portrait_active() && form_type == 12 {
+        9 // FormType.BIG_ONE_BUTTON (green header bar + Close button)
+    } else {
+        form_type
+    };
+    log(&format!(
+        "DialogHomeMenuMain.Open(stackType={stack_type}, formType={form_type} -> {eff_form})"
+    ));
+    if let Some(d) = H_HOME_MENU_OPEN.get() {
+        d.call(on_close, on_intercept, stack_type, eff_form, method);
+    }
+}
+
+unsafe extern "C" fn hk_smf_on_click_log(this_smf: *mut c_void, method: *const c_void) {
+    log(&format!(
+        "PartsSingleModeCommonFooter.OnClickLog clicked (portrait_active={})",
+        portrait_active()
+    ));
+    if let Some(d) = H_SMF_ON_CLICK_LOG.get() {
+        d.call(this_smf, method);
+    }
+}
+
+unsafe extern "C" fn hk_smf_on_click_menu(this_smf: *mut c_void, method: *const c_void) {
+    log(&format!(
+        "PartsSingleModeCommonFooter.OnClickMenu clicked (portrait_active={})",
+        portrait_active()
+    ));
+    if let Some(d) = H_SMF_ON_CLICK_MENU.get() {
+        d.call(this_smf, method);
+    }
+}
+
+unsafe extern "C" fn hk_sm_log_push(
+    on_destroy: *mut c_void,
+    stack_type: i32,
+    form_type: i32,
+    method: *const c_void,
+) -> *mut c_void {
+    let eff_form = if portrait_active() && stack_type != 1000 && form_type == 12 {
+        9 // FormType.BIG_ONE_BUTTON (green header bar + Close button)
+    } else {
+        form_type
+    };
+    log(&format!(
+        "SingleModeLogDialog.PushDialog(stackType={stack_type}, formType={form_type} -> {eff_form}, portrait_active={})",
+        portrait_active()
+    ));
+    if let Some(d) = H_SM_LOG_PUSH.get() {
+        d.call(on_destroy, stack_type, eff_form, method)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+unsafe extern "C" fn hk_topmenu_setup_pos(this_tm: *mut c_void, method: *const c_void) {
+    if portrait_active() {
+        log("DialogSingleModeTopMenu.SetupButtonPositions skipped in portrait (Career Profile kept)");
+        return;
+    }
+    if let Some(d) = H_TOPMENU_SETUP_POS.get() {
+        d.call(this_tm, method);
+    }
+}
+
+// PURE REPLACEMENT — never calls trampoline! (prologue is sub rsp, 0x28; cmp [rip+...], 0)
+unsafe extern "C" fn hk_reserve_open_right_dialog(_method: *const c_void) {
+    if portrait_active() {
+        log("DialogManager.ReserveOpenRightDialog suppressed in portrait mode");
+        return;
+    }
+    if let Some(h) = HANDLES.get() {
+        if let Some(set_static) = h.field_static_set_value {
+            if !h.f_open_right_reserved.is_null() {
+                let mut v: bool = true;
+                set_static(h.f_open_right_reserved, &mut v as *mut bool as *mut c_void);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn hk_instantiate_dialog(data: *mut c_void, method: *const c_void) -> *mut c_void {
+    if portrait_active() && !data.is_null() {
+        let stack = *((data as *const u8).add(0x68) as *const i32);
+        let canvas = *((data as *const u8).add(0x30) as *const i32);
+        if stack == 0x3e9 || canvas == 0x3e9 {
+            *((data as *mut u8).add(0x68) as *mut i32) = 1; // DispStackType.Simple
+            *((data as *mut u8).add(0x30) as *mut i32) = 0; // UIManager.DialogCanvas
+            *((data as *mut u8).add(0xe8) as *mut *mut c_void) = std::ptr::null_mut();
+            *((data as *mut u8).add(0x130) as *mut u8) = 0;
+            log(&format!(
+                "DialogManager.InstantiateDialog: redirected SteamRight (stack=0x{stack:x}, canvas=0x{canvas:x}) -> center DialogCanvas"
+            ));
+        }
+    }
+    if let Some(d) = H_INSTANTIATE_DIALOG.get() {
+        d.call(data, method)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+unsafe extern "C" fn hk_title_ori_movenext(this_enum: *mut c_void, method: *const c_void) -> bool {
+    if PORTRAIT_ENABLED.load(Ordering::Relaxed) && !this_enum.is_null() {
+        if let Some(h) = HANDLES.get() {
+            if let Some(set_ori) = h.ori_wrapper_set_fn {
+                let state = *((this_enum as *const u8).add(0x10) as *const i32);
+                if state == 0 {
+                    *((this_enum as *mut u8).add(0x10) as *mut i32) = -1;
+                    let wrapper = *((this_enum as *const u8).add(0x20) as *const *mut c_void);
+                    if !wrapper.is_null() {
+                        set_ori(wrapper, 1, h.ori_wrapper_set_m); // ScreenOrientation.Portrait
+                        log("TitleViewController.GetChangeViewOrientation: forced Portrait (1)");
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    if let Some(d) = H_TITLE_ORI_MOVENEXT.get() {
+        d.call(this_enum, method)
+    } else {
+        false
+    }
+}
+
+unsafe fn install_detour<T: retour::Function>(
+    name: &str,
+    target: *const c_void,
+    detour: T,
+    slot: &OnceLock<GenericDetour<T>>,
+) {
+    if target.is_null() {
+        log(&format!("HOOK {name}: SKIP (null target)"));
+        return;
+    }
+    let target_fn: T = std::mem::transmute_copy(&target);
+    match GenericDetour::new(target_fn, detour) {
+        Ok(d) => match d.enable() {
+            Ok(()) => {
+                let _ = slot.set(d);
+                log(&format!("HOOK {name}: ok @ {:p}", target));
+            }
+            Err(e) => log(&format!("HOOK {name}: enable failed: {e:?}")),
+        },
+        Err(e) => log(&format!("HOOK {name}: create failed: {e:?}")),
+    }
+}
+
+fn hotkey_loop() {
+    let mut prev_f9 = false;
+    let mut prev_f10 = false;
+    let mut tick_count: u32 = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(80));
+        let hwnd = GAME_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            continue;
+        }
+        tick_count = tick_count.wrapping_add(1);
+        if tick_count % 3 == 0 {
+            unsafe { PostMessageW(hwnd, WM_APP_TICK, 0, 0) };
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != hwnd {
+            prev_f9 = false;
+            prev_f10 = false;
+            continue;
+        }
+        let f9 = unsafe { (GetAsyncKeyState(VK_F9) as u16) & 0x8000 != 0 };
+        let f10 = unsafe { (GetAsyncKeyState(VK_F10) as u16) & 0x8000 != 0 };
+
+        if f9 && !prev_f9 {
+            let new_val = !PORTRAIT_ENABLED.load(Ordering::Relaxed);
+            PORTRAIT_ENABLED.store(new_val, Ordering::SeqCst);
+            log(&format!("HOTKEY F9: PORTRAIT_ENABLED = {new_val}"));
+            unsafe { PostMessageW(hwnd, WM_APP_APPLY, 0, 0) };
+        }
+        if f10 && !prev_f10 {
+            let new_val = !USE_9_16.load(Ordering::Relaxed);
+            USE_9_16.store(new_val, Ordering::SeqCst);
+            log(&format!(
+                "HOTKEY F10: aspect = {}",
+                if new_val { "9:16" } else { "3:4" }
+            ));
+            if portrait_active() {
+                unsafe { PostMessageW(hwnd, WM_APP_APPLY, 0, 0) };
+            }
+        }
+        prev_f9 = f9;
+        prev_f10 = f10;
+    }
+}
+
+fn boot() {
+    init_log();
+
+    let mut waited = 0u64;
+    let ga = loop {
+        let h = unsafe { GetModuleHandleA(b"GameAssembly.dll\0".as_ptr() as *const c_char) };
+        if !h.is_null() {
+            break h;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        waited += 100;
+        if waited >= 60_000 {
+            log("ERROR: timed out waiting for GameAssembly.dll");
+            return;
+        }
+    };
+    log(&format!("GameAssembly.dll base = {:p}", ga));
+
+    let api = match unsafe { Api::load(ga) } {
+        Ok(a) => a,
+        Err(e) => {
+            log(&format!("ERROR: Api::load failed: {e}"));
+            return;
+        }
+    };
+
+    let mut dwait = 0u64;
+    let dom = loop {
+        let d = unsafe { (api.domain_get)() };
+        if !d.is_null() {
+            break d;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        dwait += 100;
+        if dwait >= 60_000 {
+            log("ERROR: timed out waiting for il2cpp_domain_get()");
+            return;
+        }
+    };
+
+    // Wait for Gallop.UIManager to be resolvable.
+    let thread = unsafe { (api.thread_attach)(dom) };
+    let mut cwait = 0u64;
+    let k_ui = loop {
+        let k = unsafe { api.find_class(dom, "Gallop", "UIManager") };
+        if !k.is_null() {
+            break k;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        cwait += 100;
+        if cwait >= 60_000 {
+            log("ERROR: timed out waiting for Gallop.UIManager");
+            unsafe { (api.thread_detach)(thread) };
+            return;
+        }
+    };
+    std::thread::sleep(Duration::from_millis(500));
+
+    unsafe {
+        let k_steam = api.find_class(dom, "Gallop", "SteamUIManager");
+        let k_uidata = api.find_nested_class(k_steam, "UIData");
+        let k_resize = api.find_class(dom, "Gallop", "StandaloneWindowResize");
+        let k_screen = api.find_class(dom, "Gallop", "Screen");
+        if let Some(cinit) = api.runtime_class_init {
+            if !k_screen.is_null() {
+                cinit(k_screen);
+            }
+        }
+        let f_screen_is_vertical = if !k_screen.is_null() {
+            CString::new("<IsVertical>k__BackingField")
+                .map(|c| (api.class_get_field_from_name)(k_screen, c.as_ptr()))
+                .unwrap_or(std::ptr::null_mut())
+        } else {
+            std::ptr::null_mut()
+        };
+        let k_dlg_mgr = api.find_class(dom, "Gallop", "DialogManager");
+        if let Some(cinit) = api.runtime_class_init {
+            if !k_dlg_mgr.is_null() {
+                cinit(k_dlg_mgr);
+            }
+        }
+        let f_open_right_reserved = if !k_dlg_mgr.is_null() {
+            CString::new("_openRightDialogReserved")
+                .map(|c| (api.class_get_field_from_name)(k_dlg_mgr, c.as_ptr()))
+                .unwrap_or(std::ptr::null_mut())
+        } else {
+            std::ptr::null_mut()
+        };
+        let k_uscreen = api.find_class(dom, "UnityEngine", "Screen");
+        let k_cam = api.find_class(dom, "UnityEngine", "Camera");
+        let k_beh = api.find_class(dom, "UnityEngine", "Behaviour");
+        let k_tex = api.find_class(dom, "UnityEngine", "Texture");
+        let k_tap = api.find_class(dom, "Gallop", "TapEffectController");
+        let k_input = api.find_class(dom, "UnityEngine", "Input");
+        let k_tf = api.find_class(dom, "UnityEngine", "Transform");
+        let k_comp = api.find_class(dom, "UnityEngine", "Component");
+        let k_go = api.find_class(dom, "UnityEngine", "GameObject");
+        let k_sel = api.find_class(dom, "UnityEngine.UI", "Selectable");
+        let k_hdr = api.find_class(dom, "Gallop", "Header");
+        let k_smf = api.find_class(dom, "Gallop", "PartsSingleModeCommonFooter");
+        let k_dhm = api.find_class(dom, "Gallop", "DialogHomeMenuMain");
+        let k_sm_log = api.find_class(dom, "Gallop", "SingleModeLogDialog");
+        let k_btn = api.find_class(dom, "Gallop", "ButtonCommon");
+
+        let m_input_mp = api.method(k_input, "get_mousePosition_Injected", 1);
+        let m_cam_pw = api.method(k_cam, "get_pixelWidth", 0);
+        let m_cam_ph = api.method(k_cam, "get_pixelHeight", 0);
+        let m_cam_s2w = api.method(k_cam, "ScreenToWorldPoint_Injected", 3);
+        let m_tf_inv = api.method(k_tf, "InverseTransformPoint_Injected", 2);
+        let m_comp_go = api.method(k_comp, "get_gameObject", 0);
+        let m_go_act = api.method(k_go, "get_activeSelf", 0);
+        let m_go_set_act = api.method(k_go, "SetActive", 1);
+        let m_sel_set_int = api.method(k_sel, "set_interactable", 1);
+        let m_steam_close_dlg = api.method(k_steam, "CloseDialog", 0);
+        let m_steam_restore_band = api.method(k_steam, "RestorePrevSelectedBandMenu", 0);
+        let k_ori_wrap = api.find_nested_class(k_screen, "ScreenOrientationClassWrapper");
+        let m_ori_wrap_set = api.method(k_ori_wrap, "set_Orientation", 1);
+        let m_btn_set_on_click = api.method(k_btn, "SetOnClick", 1);
+        let k_btn_callback = match (api.method_get_param, api.class_from_type) {
+            (Some(get_param), Some(cls_from_t)) if !m_btn_set_on_click.is_null() => {
+                let pt = get_param(m_btn_set_on_click, 0);
+                if pt.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    cls_from_t(pt)
+                }
+            }
+            _ => std::ptr::null_mut(),
+        };
+        if !k_btn_callback.is_null() {
+            if let Some(cinit) = api.runtime_class_init {
+                cinit(k_btn_callback);
+            }
+        }
+        let m_cb_ctor = api.method(k_btn_callback, ".ctor", 2);
+        let m_hdr_on_click_menu = api.method(k_hdr, "OnClickMenuButton", 0);
+        let m_smf_on_click_log = api.method(k_smf, "OnClickLog", 0);
+        let m_smf_on_click_menu = api.method(k_smf, "OnClickMenu", 0);
+        let cb_name = if k_btn_callback.is_null() {
+            "null".to_string()
+        } else {
+            cstr((api.class_get_name)(k_btn_callback))
+        };
+        log(&format!(
+            "delegate wiring: cb_class={cb_name} ctor={} set_on_click={} hdr_menu={} smf_log={} smf_menu={}",
+            !Api::method_ptr_of(m_cb_ctor).is_null(),
+            !Api::method_ptr_of(m_btn_set_on_click).is_null(),
+            !m_hdr_on_click_menu.is_null(),
+            !m_smf_on_click_log.is_null(),
+            !m_smf_on_click_menu.is_null(),
+        ));
+
+        let m_sw = api.method(k_uscreen, "get_width", 0);
+        let m_sh = api.method(k_uscreen, "get_height", 0);
+        let p_sw = Api::method_ptr_of(m_sw);
+        let p_sh = Api::method_ptr_of(m_sh);
+        if p_sw.is_null() || p_sh.is_null() {
+            log("ERROR: missing UnityEngine.Screen.get_width/get_height");
+            (api.thread_detach)(thread);
+            return;
+        }
+
+        let m_set_res = api.find_method_param_type(k_uscreen, "SetResolution", 3, 2, "System.Boolean");
+        let p_set_res = Api::method_ptr_of(m_set_res);
+        log(&format!("UnityEngine.Screen.SetResolution(int,int,bool): ptr={:p}", p_set_res));
+
+        let m_cam_get = api.method(k_cam, "get_rect_Injected", 1);
+        let m_cam_set = api.method(k_cam, "set_rect_Injected", 1);
+        let m_beh_en = api.method(k_beh, "set_enabled", 1);
+        let m_dis_cam = api.method(k_steam, "DisableCamera", 0);
+        let m_ui_crt = api.method(k_ui, "CreateRenderTextureFromScreen", 0);
+        let m_ui_adj = api.method(k_ui, "AdjustSafeArea", 0);
+        let m_set_pr = api.method(k_resize, "set_IsPreventReShape", 1);
+        let m_tex_w = api.method(k_tex, "get_width", 0);
+        let m_tex_h = api.method(k_tex, "get_height", 0);
+
+        let handles = RuntimeHandles {
+            runtime_invoke: api.runtime_invoke,
+            field_static_get_value: api.field_static_get_value,
+            field_static_set_value: api.field_static_set_value,
+            f_screen_is_vertical,
+            f_open_right_reserved,
+            screen_get_width_fn: std::mem::transmute(p_sw),
+            screen_get_width_m: m_sw,
+            screen_get_height_fn: std::mem::transmute(p_sh),
+            screen_get_height_m: m_sh,
+            screen_set_res_fn: if p_set_res.is_null() { None } else { Some(std::mem::transmute(p_set_res)) },
+            screen_set_res_m: m_set_res,
+            cam_get_rect_fn: {
+                let p = Api::method_ptr_of(m_cam_get);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            cam_get_rect_m: m_cam_get,
+            cam_set_rect_fn: {
+                let p = Api::method_ptr_of(m_cam_set);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            cam_set_rect_m: m_cam_set,
+            beh_set_enabled_fn: {
+                let p = Api::method_ptr_of(m_beh_en);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            beh_set_enabled_m: m_beh_en,
+            steam_disable_cam_fn: {
+                let p = Api::method_ptr_of(m_dis_cam);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            steam_disable_cam_m: m_dis_cam,
+            ui_create_rt_fn: {
+                let p = Api::method_ptr_of(m_ui_crt);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            ui_create_rt_m: m_ui_crt,
+            ui_adjust_safe_area_fn: {
+                let p = Api::method_ptr_of(m_ui_adj);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            ui_adjust_safe_area_m: m_ui_adj,
+            set_prevent_reshape_fn: {
+                let p = Api::method_ptr_of(m_set_pr);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            set_prevent_reshape_m: m_set_pr,
+            tex_get_width_m: m_tex_w,
+            tex_get_height_m: m_tex_h,
+            input_mouse_pos_fn: {
+                let p = Api::method_ptr_of(m_input_mp);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            input_mouse_pos_m: m_input_mp,
+            cam_pixel_w_fn: {
+                let p = Api::method_ptr_of(m_cam_pw);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            cam_pixel_w_m: m_cam_pw,
+            cam_pixel_h_fn: {
+                let p = Api::method_ptr_of(m_cam_ph);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            cam_pixel_h_m: m_cam_ph,
+            cam_s2w_fn: {
+                let p = Api::method_ptr_of(m_cam_s2w);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            cam_s2w_m: m_cam_s2w,
+            tf_inv_fn: {
+                let p = Api::method_ptr_of(m_tf_inv);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            tf_inv_m: m_tf_inv,
+            off_tap_cam: api.instance_field_offset(k_tap, "_camera"),
+            off_tap_cam_tf: api.instance_field_offset(k_tap, "_cameraTransform"),
+            comp_get_go_fn: {
+                let p = Api::method_ptr_of(m_comp_go);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            comp_get_go_m: m_comp_go,
+            go_active_self_fn: {
+                let p = Api::method_ptr_of(m_go_act);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            go_active_self_m: m_go_act,
+            go_set_active_fn: {
+                let p = Api::method_ptr_of(m_go_set_act);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            go_set_active_m: m_go_set_act,
+            sel_set_interactable_fn: {
+                let p = Api::method_ptr_of(m_sel_set_int);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            sel_set_interactable_m: m_sel_set_int,
+            steam_close_dialog_fn: {
+                let p = Api::method_ptr_of(m_steam_close_dlg);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            steam_close_dialog_m: m_steam_close_dlg,
+            steam_restore_band_fn: {
+                let p = Api::method_ptr_of(m_steam_restore_band);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            steam_restore_band_m: m_steam_restore_band,
+            ori_wrapper_set_fn: {
+                let p = Api::method_ptr_of(m_ori_wrap_set);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            ori_wrapper_set_m: m_ori_wrap_set,
+            object_new: api.object_new,
+            k_btn_callback,
+            callback_ctor_fn: {
+                let p = Api::method_ptr_of(m_cb_ctor);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            callback_ctor_m: m_cb_ctor,
+            btn_set_on_click_fn: {
+                let p = Api::method_ptr_of(m_btn_set_on_click);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            btn_set_on_click_m: m_btn_set_on_click,
+            m_hdr_on_click_menu,
+            m_smf_on_click_log,
+            m_smf_on_click_menu,
+            off_ui_header: api.instance_field_offset(k_ui, "_header"),
+            off_ui_sm_footer: api.instance_field_offset(k_ui, "_singleModeFooter"),
+            off_hdr_menu_btn: api.instance_field_offset(k_hdr, "_menuButton"),
+            off_smf_log_btn: api.instance_field_offset(k_smf, "_logButton"),
+            off_smf_menu_btn: api.instance_field_offset(k_smf, "_menuButton"),
+            off_ui_steam: api.instance_field_offset(k_ui, "_steamUIManager"),
+            off_ui_blit_cam: api.instance_field_offset(k_ui, "_uiToFrameBufferBlitCamera"),
+            off_ui_texture: api.instance_field_offset(k_ui, "_uiTexture"),
+            off_ui_left_rect: api.instance_field_offset(k_ui, "LEFT_RECT"),
+            off_ui_center_rect: api.instance_field_offset(k_ui, "CENTER_RECT"),
+            off_ui_right_rect: api.instance_field_offset(k_ui, "RIGHT_RECT"),
+            off_ui_full_rect: api.instance_field_offset(k_ui, "FULL_RECT"),
+            off_steam_tex_arr: api.instance_field_offset(k_steam, "_textureDataArray"),
+            off_uidata_blit_cam: api.instance_field_offset(k_uidata, "_uiToFrameBufferBlitCamera"),
+            off_uidata_left_rect: api.instance_field_offset(k_uidata, "LEFT_RECT"),
+            off_uidata_right_rect: api.instance_field_offset(k_uidata, "RIGHT_RECT"),
+        };
+
+        log(&format!(
+            "offsets UIManager(steam={:?} cam={:?} tex={:?} L={:?} C={:?} R={:?} F={:?}) Steam(arr={:?}) UIData(cam={:?} L={:?} R={:?}) Tap(cam={:?} tf={:?})",
+            handles.off_ui_steam,
+            handles.off_ui_blit_cam,
+            handles.off_ui_texture,
+            handles.off_ui_left_rect,
+            handles.off_ui_center_rect,
+            handles.off_ui_right_rect,
+            handles.off_ui_full_rect,
+            handles.off_steam_tex_arr,
+            handles.off_uidata_blit_cam,
+            handles.off_uidata_left_rect,
+            handles.off_uidata_right_rect,
+            handles.off_tap_cam,
+            handles.off_tap_cam_tf,
+        ));
+        let _ = HANDLES.set(handles);
+
+        let k_im = api.find_class(dom, "UnityEngine.EventSystems", "GallopStandaloneInputModule");
+        let k_gi = api.find_class(dom, "Gallop", "GallopInput");
+        let k_dsm = api.find_class(dom, "Gallop", "DialogSingleModeTopMenu");
+        let k_tvc = api.find_class(dom, "Gallop", "TitleViewController");
+        let k_tvc_ori = api.find_nested_class(k_tvc, "<GetChangeViewOrientation>d__37");
+
+        install_detour(
+            "UIManager.SetUiToFrameBufferBlitCameraRect",
+            api.method_ptr(k_ui, "SetUiToFrameBufferBlitCameraRect", 1),
+            hk_set_blit_rect as FnSetBlitRect,
+            &H_SET_BLIT_RECT,
+        );
+        install_detour(
+            "UIManager.CreateRenderTextureFromScreen",
+            api.method_ptr(k_ui, "CreateRenderTextureFromScreen", 0),
+            hk_create_rt as FnCreateRT,
+            &H_CREATE_RT,
+        );
+        install_detour(
+            "SteamUIManager+UIData.SetEnable",
+            api.method_ptr(k_uidata, "SetEnable", 1),
+            hk_uidata_set_enable as FnUiDataSetEnable,
+            &H_UIDATA_SET_ENABLE,
+        );
+        install_detour(
+            "SteamUIManager.GetTouchPositionCameraType",
+            api.method_ptr(k_steam, "GetTouchPositionCameraType", 1),
+            hk_get_touch_cam_type as FnGetTouchCamType,
+            &H_GET_TOUCH_CAM_TYPE,
+        );
+        install_detour(
+            "SteamUIManager.GetTouchPositionOffsetX",
+            api.method_ptr(k_steam, "GetTouchPositionOffsetX", 1),
+            hk_get_touch_offset_x as FnGetTouchOffsetX,
+            &H_GET_TOUCH_OFFSET_X,
+        );
+        install_detour(
+            "StandaloneWindowResize.KeepAspectRatio",
+            api.method_ptr(k_resize, "KeepAspectRatio", 2),
+            hk_keep_aspect as FnKeepAspect,
+            &H_KEEP_ASPECT,
+        );
+        install_detour(
+            "StandaloneWindowResize.set_IsPreventReShape",
+            api.method_ptr(k_resize, "set_IsPreventReShape", 1),
+            hk_set_prevent_reshape as FnSetPreventReshape,
+            &H_SET_PREVENT_RESHAPE,
+        );
+        install_detour(
+            "StandaloneWindowResize.WndProc",
+            api.method_ptr(k_resize, "WndProc", 4),
+            hk_wndproc as FnWndProc,
+            &H_WNDPROC,
+        );
+        install_detour(
+            "DialogManager.PushSteamDialogSequence",
+            api.method_ptr(k_dlg_mgr, "PushSteamDialogSequence", 1),
+            hk_push_steam_dialog as FnPushSteamDialog,
+            &H_PUSH_STEAM_DIALOG,
+        );
+        install_detour(
+            "GallopStandaloneInputModule.AdjustSplitWindowTouchPos",
+            api.method_ptr(k_im, "AdjustSplitWindowTouchPos", 1),
+            hk_adjust_split_touch as FnAdjustSplitTouch,
+            &H_ADJUST_SPLIT_TOUCH,
+        );
+        install_detour(
+            "GallopInput.mousePosition",
+            api.method_ptr(k_gi, "mousePosition", 0),
+            hk_gallop_mouse_pos as FnGallopMousePos,
+            &H_GALLOP_MOUSE_POS,
+        );
+        install_detour(
+            "Gallop.Screen.get_Width",
+            api.method_ptr(k_screen, "get_Width", 0),
+            hk_screen_get_width as FnScreenGetWidth,
+            &H_SCREEN_GET_WIDTH,
+        );
+        install_detour(
+            "TapEffectController.AdjustTouchPosition",
+            api.method_ptr(k_tap, "AdjustTouchPosition", 1),
+            hk_tap_adjust_touch as FnTapAdjustTouch,
+            &H_TAP_ADJUST_TOUCH,
+        );
+        install_detour(
+            "Header.Initialize",
+            api.method_ptr(k_hdr, "Initialize", 0),
+            hk_header_init as FnHeaderInit,
+            &H_HEADER_INIT,
+        );
+        install_detour(
+            "Header.OnClickMenuButton",
+            api.method_ptr(k_hdr, "OnClickMenuButton", 0),
+            hk_header_on_click_menu as FnHeaderOnClickMenu,
+            &H_HEADER_ON_CLICK_MENU,
+        );
+        install_detour(
+            "PartsSingleModeCommonFooter.Setup",
+            api.method_ptr(k_smf, "Setup", 0),
+            hk_smf_setup as FnSmFooterSetup,
+            &H_SMF_SETUP,
+        );
+        install_detour(
+            "PartsSingleModeCommonFooter.SetButtonEnable/4",
+            api.method_ptr(k_smf, "SetButtonEnable", 4),
+            hk_smf_set_btn_enable as FnSmFooterSetBtnEnable,
+            &H_SMF_SET_BTN_ENABLE,
+        );
+        install_detour(
+            "DialogHomeMenuMain.Open/4",
+            api.method_ptr(k_dhm, "Open", 4),
+            hk_home_menu_open as FnHomeMenuOpen,
+            &H_HOME_MENU_OPEN,
+        );
+        install_detour(
+            "PartsSingleModeCommonFooter.OnClickLog",
+            api.method_ptr(k_smf, "OnClickLog", 0),
+            hk_smf_on_click_log as FnSmfOnClick,
+            &H_SMF_ON_CLICK_LOG,
+        );
+        install_detour(
+            "PartsSingleModeCommonFooter.OnClickMenu",
+            api.method_ptr(k_smf, "OnClickMenu", 0),
+            hk_smf_on_click_menu as FnSmfOnClick,
+            &H_SMF_ON_CLICK_MENU,
+        );
+        install_detour(
+            "SingleModeLogDialog.PushDialog/3",
+            api.method_ptr(k_sm_log, "PushDialog", 3),
+            hk_sm_log_push as FnSmLogPush,
+            &H_SM_LOG_PUSH,
+        );
+        install_detour(
+            "DialogSingleModeTopMenu.SetupButtonPositions",
+            api.method_ptr(k_dsm, "SetupButtonPositions", 0),
+            hk_topmenu_setup_pos as FnTopMenuSetupPos,
+            &H_TOPMENU_SETUP_POS,
+        );
+        install_detour(
+            "DialogManager.ReserveOpenRightDialog",
+            api.method_ptr(k_dlg_mgr, "ReserveOpenRightDialog", 0),
+            hk_reserve_open_right_dialog as FnReserveRightDialog,
+            &H_RESERVE_RIGHT_DIALOG,
+        );
+        install_detour(
+            "DialogManager.InstantiateDialog",
+            api.method_ptr(k_dlg_mgr, "InstantiateDialog", 1),
+            hk_instantiate_dialog as FnInstantiateDialog,
+            &H_INSTANTIATE_DIALOG,
+        );
+        install_detour(
+            "TitleViewController.<GetChangeViewOrientation>d__37.MoveNext",
+            api.method_ptr(k_tvc_ori, "MoveNext", 0),
+            hk_title_ori_movenext as FnTitleOriMoveNext,
+            &H_TITLE_ORI_MOVENEXT,
+        );
+
+        (api.thread_detach)(thread);
+    }
+
+    log("all hooks attempted; starting hotkey watcher");
+    hotkey_loop();
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == 1 {
+        DisableThreadLibraryCalls(hinst);
+        if !STARTED.swap(true, Ordering::SeqCst) {
+            let _ = std::thread::Builder::new()
+                .name("uma_portrait".to_string())
+                .spawn(boot);
+        }
+    }
+    1
+}
