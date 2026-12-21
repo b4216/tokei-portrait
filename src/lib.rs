@@ -6,6 +6,7 @@
 //! Hotkeys (when game window is focused):
 //! - F9  : toggle Portrait Mode ON/OFF live
 //! - F10 : toggle portrait aspect ratio between 3:4 (native center pane) and 9:16
+//! - F11 : toggle Always-on-Top
 //!
 //! Exports `DllMain` only (intentionally does NOT export `hachimi_init`).
 
@@ -45,6 +46,7 @@ extern "system" {
     fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
     fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+    fn MonitorFromRect(lprc: *const WinRect, dw_flags: u32) -> isize;
     fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
     fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
     fn GetAsyncKeyState(vkey: i32) -> i16;
@@ -53,6 +55,7 @@ extern "system" {
 }
 
 const SPI_GETWORKAREA: u32 = 0x0030;
+const WM_CLOSE: u32 = 0x0010;
 const WM_WINDOWPOSCHANGING: u32 = 0x0046;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_SIZING: u32 = 0x0214;
@@ -60,8 +63,12 @@ const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_APP_APPLY: u32 = 0x8001;
 const WM_APP_TICK: u32 = 0x8002;
 const WM_APP_SYNC_RES: u32 = 0x8003;
+const WM_APP_TOPMOST: u32 = 0x8004;
 const SC_MAXIMIZE: usize = 0xF030;
+const HWND_TOPMOST: isize = -1;
+const HWND_NOTOPMOST: isize = -2;
 const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const GWL_STYLE: i32 = -16;
@@ -69,6 +76,7 @@ const WS_THICKFRAME: u32 = 0x0004_0000;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const VK_F9: i32 = 0x78;
 const VK_F10: i32 = 0x79;
+const VK_F11: i32 = 0x7A;
 
 const WMSZ_LEFT: usize = 1;
 const WMSZ_RIGHT: usize = 2;
@@ -146,9 +154,15 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static T0: OnceLock<Instant> = OnceLock::new();
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CFG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static CFG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 static PORTRAIT_ENABLED: AtomicBool = AtomicBool::new(true);
 static USE_9_16: AtomicBool = AtomicBool::new(true);
+static ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(false);
+static TOPMOST_APPLIED: AtomicBool = AtomicBool::new(false);
+static INITIAL_RECT_APPLIED: AtomicBool = AtomicBool::new(false);
+static HAVE_CFG_LANDSCAPE: AtomicBool = AtomicBool::new(false);
 static IS_VERTICAL: AtomicBool = AtomicBool::new(false);
 static IN_ADJUST_SAFE_AREA: AtomicBool = AtomicBool::new(false);
 static LAST_RT_W: AtomicI32 = AtomicI32::new(0);
@@ -157,6 +171,12 @@ static WIRED_SM_FOOTER: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_SMF_SETUP: AtomicBool = AtomicBool::new(false);
 static GAME_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_UI_MANAGER: AtomicUsize = AtomicUsize::new(0);
+static SAVED_PORTRAIT_X: AtomicI32 = AtomicI32::new(i32::MIN);
+static SAVED_PORTRAIT_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+static SAVED_PORTRAIT_W: AtomicI32 = AtomicI32::new(0);
+static SAVED_PORTRAIT_H: AtomicI32 = AtomicI32::new(0);
+static SAVED_LANDSCAPE_X: AtomicI32 = AtomicI32::new(i32::MIN);
+static SAVED_LANDSCAPE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 static SAVED_LANDSCAPE_W: AtomicI32 = AtomicI32::new(1280);
 static SAVED_LANDSCAPE_H: AtomicI32 = AtomicI32::new(720);
 static IN_RESIZE_LOCK: AtomicBool = AtomicBool::new(false);
@@ -338,9 +358,234 @@ fn init_log() {
     let _ = T0.set(Instant::now());
     let _ = LOG_LOCK.set(Mutex::new(()));
     if let Ok(mut f) = File::create(&p) {
-        let _ = writeln!(f, "[0.000s] uma_portrait Phase 2 starting (F9=toggle portrait, F10=3:4/9:16)");
+        let _ = writeln!(f, "[0.000s] uma_portrait Phase 2 starting (F9=toggle portrait, F10=3:4/9:16, F11=always-on-top)");
         let _ = f.flush();
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Config {
+    portrait_enabled: bool,
+    use_9_16: bool,
+    always_on_top: bool,
+    portrait_x: Option<i32>,
+    portrait_y: Option<i32>,
+    portrait_w: Option<i32>,
+    portrait_h: Option<i32>,
+    landscape_x: Option<i32>,
+    landscape_y: Option<i32>,
+    landscape_w: Option<i32>,
+    landscape_h: Option<i32>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            portrait_enabled: true,
+            use_9_16: true,
+            always_on_top: false,
+            portrait_x: None,
+            portrait_y: None,
+            portrait_w: None,
+            portrait_h: None,
+            landscape_x: None,
+            landscape_y: None,
+            landscape_w: None,
+            landscape_h: None,
+        }
+    }
+}
+
+impl Config {
+    fn parse_bool(val: &str) -> Option<bool> {
+        match val.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "portrait_enabled" => {
+                    if let Some(b) = Self::parse_bool(val) {
+                        cfg.portrait_enabled = b;
+                    }
+                }
+                "aspect" => match val {
+                    "9:16" => cfg.use_9_16 = true,
+                    "3:4" => cfg.use_9_16 = false,
+                    _ => {}
+                },
+                "always_on_top" => {
+                    if let Some(b) = Self::parse_bool(val) {
+                        cfg.always_on_top = b;
+                    }
+                }
+                "portrait_x" => cfg.portrait_x = val.parse().ok(),
+                "portrait_y" => cfg.portrait_y = val.parse().ok(),
+                "portrait_w" => cfg.portrait_w = val.parse().ok(),
+                "portrait_h" => cfg.portrait_h = val.parse().ok(),
+                "landscape_x" => cfg.landscape_x = val.parse().ok(),
+                "landscape_y" => cfg.landscape_y = val.parse().ok(),
+                "landscape_w" => cfg.landscape_w = val.parse().ok(),
+                "landscape_h" => cfg.landscape_h = val.parse().ok(),
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    fn serialize(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# uma_portrait configuration (auto-saved)\n");
+        out.push_str(&format!("portrait_enabled={}\n", self.portrait_enabled));
+        out.push_str(&format!("aspect={}\n", if self.use_9_16 { "9:16" } else { "3:4" }));
+        out.push_str(&format!("always_on_top={}\n", self.always_on_top));
+        if let Some(v) = self.portrait_x {
+            out.push_str(&format!("portrait_x={v}\n"));
+        }
+        if let Some(v) = self.portrait_y {
+            out.push_str(&format!("portrait_y={v}\n"));
+        }
+        if let Some(v) = self.portrait_w {
+            out.push_str(&format!("portrait_w={v}\n"));
+        }
+        if let Some(v) = self.portrait_h {
+            out.push_str(&format!("portrait_h={v}\n"));
+        }
+        if let Some(v) = self.landscape_x {
+            out.push_str(&format!("landscape_x={v}\n"));
+        }
+        if let Some(v) = self.landscape_y {
+            out.push_str(&format!("landscape_y={v}\n"));
+        }
+        if let Some(v) = self.landscape_w {
+            out.push_str(&format!("landscape_w={v}\n"));
+        }
+        if let Some(v) = self.landscape_h {
+            out.push_str(&format!("landscape_h={v}\n"));
+        }
+        out
+    }
+
+    fn from_atomics() -> Self {
+        let opt_pos = |a: &AtomicI32| {
+            let v = a.load(Ordering::Relaxed);
+            if v == i32::MIN { None } else { Some(v) }
+        };
+        let opt_dim = |a: &AtomicI32| {
+            let v = a.load(Ordering::Relaxed);
+            if v > 0 { Some(v) } else { None }
+        };
+        Self {
+            portrait_enabled: PORTRAIT_ENABLED.load(Ordering::Relaxed),
+            use_9_16: USE_9_16.load(Ordering::Relaxed),
+            always_on_top: ALWAYS_ON_TOP.load(Ordering::Relaxed),
+            portrait_x: opt_pos(&SAVED_PORTRAIT_X),
+            portrait_y: opt_pos(&SAVED_PORTRAIT_Y),
+            portrait_w: opt_dim(&SAVED_PORTRAIT_W),
+            portrait_h: opt_dim(&SAVED_PORTRAIT_H),
+            landscape_x: opt_pos(&SAVED_LANDSCAPE_X),
+            landscape_y: opt_pos(&SAVED_LANDSCAPE_Y),
+            landscape_w: if HAVE_CFG_LANDSCAPE.load(Ordering::Relaxed) {
+                opt_dim(&SAVED_LANDSCAPE_W)
+            } else {
+                None
+            },
+            landscape_h: if HAVE_CFG_LANDSCAPE.load(Ordering::Relaxed) {
+                opt_dim(&SAVED_LANDSCAPE_H)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+fn load_config() {
+    let p = exe_dir().join("uma_portrait.cfg");
+    let _ = CFG_PATH.set(p.clone());
+    let _ = CFG_LOCK.set(Mutex::new(()));
+    match std::fs::read_to_string(&p) {
+        Ok(text) => {
+            let cfg = Config::parse(&text);
+            PORTRAIT_ENABLED.store(cfg.portrait_enabled, Ordering::SeqCst);
+            USE_9_16.store(cfg.use_9_16, Ordering::SeqCst);
+            ALWAYS_ON_TOP.store(cfg.always_on_top, Ordering::SeqCst);
+            if let Some(v) = cfg.portrait_x {
+                SAVED_PORTRAIT_X.store(v, Ordering::Relaxed);
+            }
+            if let Some(v) = cfg.portrait_y {
+                SAVED_PORTRAIT_Y.store(v, Ordering::Relaxed);
+            }
+            if let (Some(w), Some(h)) = (cfg.portrait_w, cfg.portrait_h) {
+                if w >= 360 && h >= 480 {
+                    SAVED_PORTRAIT_W.store(w, Ordering::Relaxed);
+                    SAVED_PORTRAIT_H.store(h, Ordering::Relaxed);
+                }
+            }
+            if let Some(v) = cfg.landscape_x {
+                SAVED_LANDSCAPE_X.store(v, Ordering::Relaxed);
+            }
+            if let Some(v) = cfg.landscape_y {
+                SAVED_LANDSCAPE_Y.store(v, Ordering::Relaxed);
+            }
+            if let (Some(w), Some(h)) = (cfg.landscape_w, cfg.landscape_h) {
+                if w >= 640 && h >= 360 {
+                    SAVED_LANDSCAPE_W.store(w, Ordering::Relaxed);
+                    SAVED_LANDSCAPE_H.store(h, Ordering::Relaxed);
+                    HAVE_CFG_LANDSCAPE.store(true, Ordering::Relaxed);
+                }
+            }
+            log(&format!(
+                "config loaded from {}: portrait={} aspect={} topmost={} portrait_rect=({:?},{:?},{:?}x{:?}) landscape_rect=({:?},{:?},{:?}x{:?})",
+                p.display(),
+                cfg.portrait_enabled,
+                if cfg.use_9_16 { "9:16" } else { "3:4" },
+                cfg.always_on_top,
+                cfg.portrait_x,
+                cfg.portrait_y,
+                cfg.portrait_w,
+                cfg.portrait_h,
+                cfg.landscape_x,
+                cfg.landscape_y,
+                cfg.landscape_w,
+                cfg.landscape_h,
+            ));
+        }
+        Err(_) => {
+            log(&format!("no config at {} (using defaults)", p.display()));
+        }
+    }
+}
+
+fn save_config() {
+    let Some(p) = CFG_PATH.get() else { return };
+    let lock = CFG_LOCK.get_or_init(|| Mutex::new(()));
+    let cfg = Config::from_atomics();
+    let content = cfg.serialize();
+    if let Ok(_g) = lock.lock() {
+        if let Err(e) = std::fs::write(p, content) {
+            log(&format!("failed to save config to {}: {e}", p.display()));
+        }
+    }
+}
+
+fn clamp_pos_to_work_area(x: i32, y: i32, win_w: i32, win_h: i32, work: WinRect) -> (i32, i32) {
+    let max_x = (work.right - win_w).max(work.left);
+    let max_y = (work.bottom - win_h).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
 }
 
 fn log(msg: &str) {
@@ -633,17 +878,133 @@ unsafe fn query_screen_size(h: &RuntimeHandles) -> (i32, i32) {
     (w, hh)
 }
 
-unsafe fn compute_portrait_size() -> (i32, i32) {
-    let mut work = WinRect::default();
-    let ok = SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut WinRect as *mut c_void, 0);
-    let work_h = if ok != 0 {
-        (work.bottom - work.top).max(600)
+unsafe fn compute_portrait_size(hwnd: isize) -> (i32, i32) {
+    let work = if hwnd != 0 {
+        monitor_work_area(hwnd)
     } else {
-        1040
+        let mut w = WinRect::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut w as *mut WinRect as *mut c_void, 0) != 0 {
+            w
+        } else {
+            WinRect { left: 0, top: 0, right: 1920, bottom: 1040 }
+        }
     };
+    let (dw, dh) = if hwnd != 0 { window_frame_delta(hwnd) } else { (16, 39) };
+    let max_cw = ((work.right - work.left) - dw).max(360);
+    let max_ch = ((work.bottom - work.top) - dh).max(480);
+    let aspect = target_portrait_aspect();
+
+    let sw = SAVED_PORTRAIT_W.load(Ordering::Relaxed);
+    let sh = SAVED_PORTRAIT_H.load(Ordering::Relaxed);
+    if sw >= 360 && sh >= 480 {
+        let target_h = (sh.min(max_ch) as f32).max(480.0);
+        let target_w = target_h * aspect;
+        let (cw, ch) = if (target_w as i32) <= max_cw && (target_h as i32) <= max_ch {
+            (
+                (target_w.round() as i32).max(360) & !1,
+                (target_h.round() as i32).max(480) & !1,
+            )
+        } else {
+            fit_aspect_inside(max_cw, max_ch, aspect, 360.0, 480.0)
+        };
+        return (cw, ch);
+    }
+
+    let work_h = (work.bottom - work.top).max(600);
     let h = (((work_h as f32) * 0.88) as i32).clamp(640, 1080) & !3;
-    let w = (((h as f32) * target_portrait_aspect()) as i32).clamp(360, 1080) & !3;
+    let w = (((h as f32) * aspect) as i32).clamp(360, 1080) & !3;
     (w, h)
+}
+
+unsafe fn work_area_for_rect(x: i32, y: i32, win_w: i32, win_h: i32, fallback_hwnd: isize) -> WinRect {
+    let rc = WinRect {
+        left: x,
+        top: y,
+        right: x + win_w.max(1),
+        bottom: y + win_h.max(1),
+    };
+    let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if mon != 0 {
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi) != 0 {
+            return mi.rc_work;
+        }
+    }
+    monitor_work_area(fallback_hwnd)
+}
+
+unsafe fn capture_current_window_rect(hwnd: isize) {
+    if !is_resizable_window(hwnd) || PSEUDO_MAXIMIZED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut wr = WinRect::default();
+    let mut cr = WinRect::default();
+    if GetWindowRect(hwnd, &mut wr) == 0 || GetClientRect(hwnd, &mut cr) == 0 {
+        return;
+    }
+    let cw = cr.right - cr.left;
+    let ch = cr.bottom - cr.top;
+    if cw < 320 || ch < 320 {
+        return;
+    }
+    if portrait_active() && cw < ch {
+        SAVED_PORTRAIT_X.store(wr.left, Ordering::Relaxed);
+        SAVED_PORTRAIT_Y.store(wr.top, Ordering::Relaxed);
+        SAVED_PORTRAIT_W.store(cw, Ordering::Relaxed);
+        SAVED_PORTRAIT_H.store(ch, Ordering::Relaxed);
+    } else if !portrait_active() && cw > ch {
+        SAVED_LANDSCAPE_X.store(wr.left, Ordering::Relaxed);
+        SAVED_LANDSCAPE_Y.store(wr.top, Ordering::Relaxed);
+        SAVED_LANDSCAPE_W.store(cw, Ordering::Relaxed);
+        SAVED_LANDSCAPE_H.store(ch, Ordering::Relaxed);
+        HAVE_CFG_LANDSCAPE.store(true, Ordering::Relaxed);
+    }
+}
+
+unsafe fn apply_saved_window_pos(hwnd: isize, want_portrait: bool, cw: i32, ch: i32) {
+    if !is_resizable_window(hwnd) {
+        return;
+    }
+    let (sx, sy) = if want_portrait {
+        (SAVED_PORTRAIT_X.load(Ordering::Relaxed), SAVED_PORTRAIT_Y.load(Ordering::Relaxed))
+    } else {
+        (SAVED_LANDSCAPE_X.load(Ordering::Relaxed), SAVED_LANDSCAPE_Y.load(Ordering::Relaxed))
+    };
+    if sx == i32::MIN || sy == i32::MIN {
+        return;
+    }
+    let (dw, dh) = window_frame_delta(hwnd);
+    let win_w = cw + dw;
+    let win_h = ch + dh;
+    let work = work_area_for_rect(sx, sy, win_w, win_h, hwnd);
+    let (nx, ny) = clamp_pos_to_work_area(sx, sy, win_w, win_h, work);
+    IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
+    SetWindowPos(hwnd, 0, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+}
+
+unsafe fn apply_always_on_top(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let insert_after = if ALWAYS_ON_TOP.load(Ordering::Relaxed) {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    SetWindowPos(
+        hwnd,
+        insert_after,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
+    TOPMOST_APPLIED.store(true, Ordering::Relaxed);
 }
 
 unsafe fn set_prevent_reshape(val: bool) {
@@ -774,7 +1135,7 @@ unsafe fn toggle_aspect_maximize(hwnd: isize) {
         let (cw, ch) = if pw > dw && ph > dh {
             fit_aspect_inside(pw - dw, ph - dh, aspect, min_cw, min_ch)
         } else if portrait_active() {
-            compute_portrait_size()
+            compute_portrait_size(hwnd)
         } else {
             (
                 SAVED_LANDSCAPE_W.load(Ordering::Relaxed).max(640),
@@ -795,24 +1156,41 @@ unsafe fn toggle_aspect_maximize(hwnd: isize) {
         }
     }
     IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+    if ALWAYS_ON_TOP.load(Ordering::Relaxed) {
+        apply_always_on_top(hwnd);
+    }
 }
 
 unsafe fn apply_window_size(want_portrait: bool) {
     let Some(h) = HANDLES.get() else { return };
     let Some(set_res) = h.screen_set_res_fn else { return };
+    let hwnd = GAME_HWND.load(Ordering::Relaxed);
 
     PSEUDO_MAXIMIZED.store(false, Ordering::Relaxed);
     set_prevent_reshape(want_portrait);
 
     let (uw, uh) = query_screen_size(h);
-    if !want_portrait {
-        if uw >= 960 && uh >= 540 && uw > uh {
-            SAVED_LANDSCAPE_W.store(uw, Ordering::Relaxed);
-            SAVED_LANDSCAPE_H.store(uh, Ordering::Relaxed);
-            return;
-        }
-        if uw > uh && uw >= 640 && uh >= 360 {
-            return;
+    let mut resized = false;
+    let (target_w, target_h) = if !want_portrait {
+        if !HAVE_CFG_LANDSCAPE.load(Ordering::Relaxed) {
+            if uw >= 960 && uh >= 540 && uw > uh {
+                SAVED_LANDSCAPE_W.store(uw, Ordering::Relaxed);
+                SAVED_LANDSCAPE_H.store(uh, Ordering::Relaxed);
+                apply_saved_window_pos(hwnd, false, uw, uh);
+                INITIAL_RECT_APPLIED.store(true, Ordering::SeqCst);
+                if ALWAYS_ON_TOP.load(Ordering::Relaxed) && hwnd != 0 {
+                    apply_always_on_top(hwnd);
+                }
+                return;
+            }
+            if uw > uh && uw >= 640 && uh >= 360 {
+                apply_saved_window_pos(hwnd, false, uw, uh);
+                INITIAL_RECT_APPLIED.store(true, Ordering::SeqCst);
+                if ALWAYS_ON_TOP.load(Ordering::Relaxed) && hwnd != 0 {
+                    apply_always_on_top(hwnd);
+                }
+                return;
+            }
         }
         let lw = SAVED_LANDSCAPE_W.load(Ordering::Relaxed).max(640);
         let lh = SAVED_LANDSCAPE_H.load(Ordering::Relaxed).max(360);
@@ -821,13 +1199,15 @@ unsafe fn apply_window_size(want_portrait: bool) {
             IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
             set_res(lw, lh, false, h.screen_set_res_m);
             IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+            resized = true;
         }
+        (lw, lh)
     } else {
-        if uw >= 960 && uh >= 540 && uw > uh {
+        if !HAVE_CFG_LANDSCAPE.load(Ordering::Relaxed) && uw >= 960 && uh >= 540 && uw > uh {
             SAVED_LANDSCAPE_W.store(uw, Ordering::Relaxed);
             SAVED_LANDSCAPE_H.store(uh, Ordering::Relaxed);
         }
-        let (pw, ph) = compute_portrait_size();
+        let (pw, ph) = compute_portrait_size(hwnd);
         if pw >= 360 && ph >= 480 && (uw, uh) != (pw, ph) {
             log(&format!(
                 "apply_window_size(portrait {}): ({uw}x{uh}) -> ({pw}x{ph})",
@@ -836,7 +1216,17 @@ unsafe fn apply_window_size(want_portrait: bool) {
             IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
             set_res(pw, ph, false, h.screen_set_res_m);
             IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+            resized = true;
         }
+        (pw, ph)
+    };
+
+    if want_portrait || resized || !INITIAL_RECT_APPLIED.swap(true, Ordering::SeqCst) {
+        apply_saved_window_pos(hwnd, want_portrait, target_w, target_h);
+    }
+    INITIAL_RECT_APPLIED.store(true, Ordering::SeqCst);
+    if ALWAYS_ON_TOP.load(Ordering::Relaxed) && hwnd != 0 {
+        apply_always_on_top(hwnd);
     }
 }
 
@@ -1389,6 +1779,9 @@ unsafe extern "C" fn hk_wndproc(
 ) -> isize {
     if hwnd != 0 {
         GAME_HWND.store(hwnd, Ordering::Relaxed);
+        if ALWAYS_ON_TOP.load(Ordering::Relaxed) && !TOPMOST_APPLIED.swap(true, Ordering::AcqRel) {
+            PostMessageW(hwnd, WM_APP_TOPMOST, 0, 0);
+        }
     }
 
     if msg == WM_APP_TICK {
@@ -1429,6 +1822,16 @@ unsafe extern "C" fn hk_wndproc(
         SYNC_RES_PENDING.store(false, Ordering::Release);
         sync_unity_resolution(hwnd);
         return 0;
+    }
+
+    if msg == WM_APP_TOPMOST {
+        apply_always_on_top(hwnd);
+        return 0;
+    }
+
+    if msg == WM_CLOSE {
+        capture_current_window_rect(hwnd);
+        save_config();
     }
 
     if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MAXIMIZE && is_resizable_window(hwnd) {
@@ -1520,6 +1923,8 @@ unsafe extern "C" fn hk_wndproc(
         if !SYNC_RES_PENDING.swap(true, Ordering::AcqRel) {
             PostMessageW(hwnd, WM_APP_SYNC_RES, 0, 0);
         }
+        capture_current_window_rect(hwnd);
+        save_config();
     }
 
     if let Some(d) = H_WNDPROC.get() {
@@ -1960,6 +2365,7 @@ unsafe fn install_detour<T: retour::Function>(
 fn hotkey_loop() {
     let mut prev_f9 = false;
     let mut prev_f10 = false;
+    let mut prev_f11 = false;
     let mut tick_count: u32 = 0;
     loop {
         std::thread::sleep(Duration::from_millis(80));
@@ -1975,15 +2381,18 @@ fn hotkey_loop() {
         if fg != hwnd {
             prev_f9 = false;
             prev_f10 = false;
+            prev_f11 = false;
             continue;
         }
         let f9 = unsafe { (GetAsyncKeyState(VK_F9) as u16) & 0x8000 != 0 };
         let f10 = unsafe { (GetAsyncKeyState(VK_F10) as u16) & 0x8000 != 0 };
+        let f11 = unsafe { (GetAsyncKeyState(VK_F11) as u16) & 0x8000 != 0 };
 
         if f9 && !prev_f9 {
             let new_val = !PORTRAIT_ENABLED.load(Ordering::Relaxed);
             PORTRAIT_ENABLED.store(new_val, Ordering::SeqCst);
             log(&format!("HOTKEY F9: PORTRAIT_ENABLED = {new_val}"));
+            save_config();
             unsafe { PostMessageW(hwnd, WM_APP_APPLY, 0, 0) };
         }
         if f10 && !prev_f10 {
@@ -1993,17 +2402,27 @@ fn hotkey_loop() {
                 "HOTKEY F10: aspect = {}",
                 if new_val { "9:16" } else { "3:4" }
             ));
+            save_config();
             if portrait_active() {
                 unsafe { PostMessageW(hwnd, WM_APP_APPLY, 0, 0) };
             }
         }
+        if f11 && !prev_f11 {
+            let new_val = !ALWAYS_ON_TOP.load(Ordering::Relaxed);
+            ALWAYS_ON_TOP.store(new_val, Ordering::SeqCst);
+            log(&format!("HOTKEY F11: ALWAYS_ON_TOP = {new_val}"));
+            save_config();
+            unsafe { PostMessageW(hwnd, WM_APP_TOPMOST, 0, 0) };
+        }
         prev_f9 = f9;
         prev_f10 = f10;
+        prev_f11 = f11;
     }
 }
 
 fn boot() {
     init_log();
+    load_config();
 
     let mut waited = 0u64;
     let ga = loop {
@@ -2539,4 +2958,60 @@ pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *m
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip() {
+        let cfg = Config {
+            portrait_enabled: false,
+            use_9_16: false,
+            always_on_top: true,
+            portrait_x: Some(120),
+            portrait_y: Some(40),
+            portrait_w: Some(540),
+            portrait_h: Some(720),
+            landscape_x: Some(-10),
+            landscape_y: Some(25),
+            landscape_w: Some(1600),
+            landscape_h: Some(900),
+        };
+        let text = cfg.serialize();
+        let parsed = Config::parse(&text);
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn config_parse_ignores_comments_and_bad_lines() {
+        let text = r#"
+# comment line
+portrait_enabled = maybe
+aspect = 16:9
+always_on_top = yes
+portrait_x = not_a_number
+portrait_w = 600
+unknown_key = 123
+no_equals_sign
+"#;
+        let parsed = Config::parse(text);
+        assert!(parsed.portrait_enabled);
+        assert!(parsed.use_9_16);
+        assert!(parsed.always_on_top);
+        assert_eq!(parsed.portrait_x, None);
+        assert_eq!(parsed.portrait_w, Some(600));
+        assert_eq!(parsed.landscape_w, None);
+    }
+
+    #[test]
+    fn clamp_pos_keeps_window_inside_work_area() {
+        let work = WinRect { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert_eq!(clamp_pos_to_work_area(-50, -20, 500, 900, work), (0, 0));
+        assert_eq!(clamp_pos_to_work_area(1800, 500, 500, 900, work), (1420, 140));
+        assert_eq!(clamp_pos_to_work_area(200, 50, 500, 900, work), (200, 50));
+        // Window larger than work area anchors to top-left
+        assert_eq!(clamp_pos_to_work_area(100, 100, 2200, 1200, work), (0, 0));
+    }
 }
