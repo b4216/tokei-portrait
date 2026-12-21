@@ -140,6 +140,7 @@ type FnGallopMousePos = unsafe extern "C" fn(*mut Vec3, *const c_void) -> *mut V
 type FnScreenGetWidth = unsafe extern "C" fn(*const c_void) -> i32;
 type FnTapAdjustTouch = unsafe extern "C" fn(*mut c_void, *mut Vec3, *const c_void);
 type FnHeaderInit = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnHeaderShow = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
 type FnHeaderOnClickMenu = unsafe extern "C" fn(*mut c_void, *const c_void);
 type FnSmFooterSetup = unsafe extern "C" fn(*mut c_void, *const c_void);
 type FnSmFooterSetBtnEnable = unsafe extern "C" fn(*mut c_void, bool, bool, bool, bool, *const c_void);
@@ -165,6 +166,7 @@ static H_GALLOP_MOUSE_POS: OnceLock<GenericDetour<FnGallopMousePos>> = OnceLock:
 static H_SCREEN_GET_WIDTH: OnceLock<GenericDetour<FnScreenGetWidth>> = OnceLock::new();
 static H_TAP_ADJUST_TOUCH: OnceLock<GenericDetour<FnTapAdjustTouch>> = OnceLock::new();
 static H_HEADER_INIT: OnceLock<GenericDetour<FnHeaderInit>> = OnceLock::new();
+static H_HEADER_SHOW: OnceLock<GenericDetour<FnHeaderShow>> = OnceLock::new();
 static H_HEADER_ON_CLICK_MENU: OnceLock<GenericDetour<FnHeaderOnClickMenu>> = OnceLock::new();
 static H_SMF_SETUP: OnceLock<GenericDetour<FnSmFooterSetup>> = OnceLock::new();
 static H_SMF_SET_BTN_ENABLE: OnceLock<GenericDetour<FnSmFooterSetBtnEnable>> = OnceLock::new();
@@ -234,6 +236,12 @@ struct RuntimeHandles {
     steam_restore_band_m: Method,
     ori_wrapper_set_fn: Option<unsafe extern "C" fn(*mut c_void, i32, *const c_void)>,
     ori_wrapper_set_m: Method,
+    dhm_is_open_fn: Option<unsafe extern "C" fn(*const c_void) -> bool>,
+    dhm_is_open_m: Method,
+    dhm_clear_ref_fn: Option<unsafe extern "C" fn(*const c_void)>,
+    dhm_clear_ref_m: Method,
+    dm_is_show_dialog_fn: Option<unsafe extern "C" fn(*const c_void) -> bool>,
+    dm_is_show_dialog_m: Method,
     // OnClick delegate wiring handles
     object_new: Option<FnObjectNew>,
     k_btn_callback: Class,
@@ -865,6 +873,9 @@ unsafe fn sync_portrait_buttons(ui: *mut c_void, want_portrait: bool) {
     // Header._menuButton (always read via GC-rooted UIManager field)
     if let (Some(off_hdr), Some(off_btn)) = (h.off_ui_header, h.off_hdr_menu_btn) {
         let hdr = *((ui as *const u8).add(off_hdr) as *const *mut c_void);
+        if !want_portrait {
+            WIRED_HEADER.store(0, Ordering::Relaxed);
+        }
         if is_unity_alive(hdr) {
             let btn = *((hdr as *const u8).add(off_btn) as *const *mut c_void);
             if want_portrait && WIRED_HEADER.load(Ordering::Relaxed) != hdr as usize {
@@ -879,6 +890,9 @@ unsafe fn sync_portrait_buttons(ui: *mut c_void, want_portrait: bool) {
                 }
             }
             set_component_go_active(h, btn, want_portrait);
+            if want_portrait {
+                set_selectable_interactable(h, btn, true);
+            }
         }
     }
 
@@ -940,7 +954,17 @@ unsafe fn enforce_portrait_buttons(ui: *mut c_void) {
                 if let (Some(get_go), Some(get_act)) = (h.comp_get_go_fn, h.go_active_self_fn) {
                     let go = get_go(btn, h.comp_get_go_m);
                     if is_unity_alive(go) && !get_act(go, h.go_active_self_m) {
+                        if wire_button_on_click(
+                            h,
+                            btn,
+                            hdr,
+                            h.m_hdr_on_click_menu,
+                            "Header._menuButton -> OnClickMenuButton (enforce)",
+                        ) {
+                            WIRED_HEADER.store(hdr as usize, Ordering::Relaxed);
+                        }
                         if set_component_go_active(h, btn, true) {
+                            set_selectable_interactable(h, btn, true);
                             log("enforce: re-enabled Header._menuButton");
                         }
                     }
@@ -1396,6 +1420,7 @@ unsafe extern "C" fn hk_tap_adjust_touch(this_tap: *mut c_void, pos: *mut Vec3, 
 }
 
 unsafe extern "C" fn hk_header_init(this_hdr: *mut c_void, method: *const c_void) {
+    WIRED_HEADER.store(0, Ordering::Relaxed);
     if let Some(d) = H_HEADER_INIT.get() {
         d.call(this_hdr, method);
     }
@@ -1403,18 +1428,17 @@ unsafe extern "C" fn hk_header_init(this_hdr: *mut c_void, method: *const c_void
         if let Some(h) = HANDLES.get() {
             if let Some(off_btn) = h.off_hdr_menu_btn {
                 let btn = *((this_hdr as *const u8).add(off_btn) as *const *mut c_void);
-                if WIRED_HEADER.load(Ordering::Relaxed) != this_hdr as usize {
-                    if wire_button_on_click(
-                        h,
-                        btn,
-                        this_hdr,
-                        h.m_hdr_on_click_menu,
-                        "Header._menuButton -> OnClickMenuButton",
-                    ) {
-                        WIRED_HEADER.store(this_hdr as usize, Ordering::Relaxed);
-                    }
+                if wire_button_on_click(
+                    h,
+                    btn,
+                    this_hdr,
+                    h.m_hdr_on_click_menu,
+                    "Header._menuButton -> OnClickMenuButton",
+                ) {
+                    WIRED_HEADER.store(this_hdr as usize, Ordering::Relaxed);
                 }
                 if set_component_go_active(h, btn, true) {
+                    set_selectable_interactable(h, btn, true);
                     log("Header.Initialize: enabled _menuButton");
                 }
             }
@@ -1422,11 +1446,56 @@ unsafe extern "C" fn hk_header_init(this_hdr: *mut c_void, method: *const c_void
     }
 }
 
+unsafe extern "C" fn hk_header_show(this_hdr: *mut c_void, arg1: *mut c_void, method: *const c_void) {
+    if let Some(d) = H_HEADER_SHOW.get() {
+        d.call(this_hdr, arg1, method);
+    }
+    if portrait_active() && is_unity_alive(this_hdr) {
+        if let Some(h) = HANDLES.get() {
+            if let Some(off_btn) = h.off_hdr_menu_btn {
+                let btn = *((this_hdr as *const u8).add(off_btn) as *const *mut c_void);
+                if wire_button_on_click(
+                    h,
+                    btn,
+                    this_hdr,
+                    h.m_hdr_on_click_menu,
+                    "Header._menuButton -> OnClickMenuButton (Show)",
+                ) {
+                    WIRED_HEADER.store(this_hdr as usize, Ordering::Relaxed);
+                }
+                set_component_go_active(h, btn, true);
+                set_selectable_interactable(h, btn, true);
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn hk_header_on_click_menu(this_hdr: *mut c_void, method: *const c_void) {
-    log(&format!(
-        "Header.OnClickMenuButton clicked (portrait_active={})",
-        portrait_active()
-    ));
+    let mut dhm_is_open = false;
+    let mut dm_show = false;
+    if let Some(h) = HANDLES.get() {
+        if let Some(f) = h.dhm_is_open_fn {
+            dhm_is_open = f(h.dhm_is_open_m);
+        }
+        if let Some(f) = h.dm_is_show_dialog_fn {
+            dm_show = f(h.dm_is_show_dialog_m);
+        }
+        log(&format!(
+            "Header.OnClickMenuButton clicked (portrait_active={}, dhm_is_open={dhm_is_open}, dm_show={dm_show})",
+            portrait_active()
+        ));
+        if portrait_active() && dhm_is_open && !dm_show {
+            if let Some(clear) = h.dhm_clear_ref_fn {
+                clear(h.dhm_clear_ref_m);
+                log("Header.OnClickMenuButton: cleared stale DialogHomeMenuMain reference");
+            }
+        }
+    } else {
+        log(&format!(
+            "Header.OnClickMenuButton clicked (portrait_active={})",
+            portrait_active()
+        ));
+    }
     if let Some(d) = H_HEADER_ON_CLICK_MENU.get() {
         d.call(this_hdr, method);
     }
@@ -1845,6 +1914,9 @@ fn boot() {
         let m_hdr_on_click_menu = api.method(k_hdr, "OnClickMenuButton", 0);
         let m_smf_on_click_log = api.method(k_smf, "OnClickLog", 0);
         let m_smf_on_click_menu = api.method(k_smf, "OnClickMenu", 0);
+        let m_dhm_is_open = api.method(k_dhm, "IsOpen", 0);
+        let m_dhm_clear_ref = api.method(k_dhm, "ClearDialogReference", 0);
+        let m_dm_is_show = api.method(k_dlg_mgr, "get_IsShowDialog", 0);
         let cb_name = if k_btn_callback.is_null() {
             "null".to_string()
         } else {
@@ -1994,6 +2066,21 @@ fn boot() {
                 if p.is_null() { None } else { Some(std::mem::transmute(p)) }
             },
             ori_wrapper_set_m: m_ori_wrap_set,
+            dhm_is_open_fn: {
+                let p = Api::method_ptr_of(m_dhm_is_open);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            dhm_is_open_m: m_dhm_is_open,
+            dhm_clear_ref_fn: {
+                let p = Api::method_ptr_of(m_dhm_clear_ref);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            dhm_clear_ref_m: m_dhm_clear_ref,
+            dm_is_show_dialog_fn: {
+                let p = Api::method_ptr_of(m_dm_is_show);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            dm_is_show_dialog_m: m_dm_is_show,
             object_new: api.object_new,
             k_btn_callback,
             callback_ctor_fn: {
@@ -2134,6 +2221,12 @@ fn boot() {
             api.method_ptr(k_hdr, "Initialize", 0),
             hk_header_init as FnHeaderInit,
             &H_HEADER_INIT,
+        );
+        install_detour(
+            "Header.Show",
+            api.method_ptr(k_hdr, "Show", 1),
+            hk_header_show as FnHeaderShow,
+            &H_HEADER_SHOW,
         );
         install_detour(
             "Header.OnClickMenuButton",
