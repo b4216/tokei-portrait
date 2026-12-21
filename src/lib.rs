@@ -41,6 +41,11 @@ extern "system" {
 extern "system" {
     fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
     fn GetClientRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
+    fn SetWindowPos(hwnd: isize, hwnd_insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
     fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut c_void, f_win_ini: u32) -> i32;
     fn GetAsyncKeyState(vkey: i32) -> i16;
     fn GetForegroundWindow() -> isize;
@@ -48,9 +53,20 @@ extern "system" {
 }
 
 const SPI_GETWORKAREA: u32 = 0x0030;
+const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_SIZING: u32 = 0x0214;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_APP_APPLY: u32 = 0x8001;
 const WM_APP_TICK: u32 = 0x8002;
+const WM_APP_SYNC_RES: u32 = 0x8003;
+const SC_MAXIMIZE: usize = 0xF030;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const GWL_STYLE: i32 = -16;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const VK_F9: i32 = 0x78;
 const VK_F10: i32 = 0x79;
 
@@ -70,6 +86,27 @@ struct WinRect {
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowPos {
+    hwnd: isize,
+    hwnd_insert_after: isize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: WinRect,
+    rc_work: WinRect,
+    dw_flags: u32,
 }
 
 #[repr(C)]
@@ -122,6 +159,13 @@ static GAME_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_UI_MANAGER: AtomicUsize = AtomicUsize::new(0);
 static SAVED_LANDSCAPE_W: AtomicI32 = AtomicI32::new(1280);
 static SAVED_LANDSCAPE_H: AtomicI32 = AtomicI32::new(720);
+static IN_RESIZE_LOCK: AtomicBool = AtomicBool::new(false);
+static SYNC_RES_PENDING: AtomicBool = AtomicBool::new(false);
+static PSEUDO_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+static PRE_MAX_X: AtomicI32 = AtomicI32::new(0);
+static PRE_MAX_Y: AtomicI32 = AtomicI32::new(0);
+static PRE_MAX_W: AtomicI32 = AtomicI32::new(0);
+static PRE_MAX_H: AtomicI32 = AtomicI32::new(0);
 
 static ORIG_RECTS: OnceLock<OrigRects> = OnceLock::new();
 static HANDLES: OnceLock<RuntimeHandles> = OnceLock::new();
@@ -611,10 +655,153 @@ unsafe fn set_prevent_reshape(val: bool) {
     }
 }
 
+unsafe fn active_aspect_and_min() -> (f32, f32, f32) {
+    if portrait_active() {
+        (target_portrait_aspect(), 360.0, 480.0)
+    } else {
+        (16.0 / 9.0, 640.0, 360.0)
+    }
+}
+
+unsafe fn is_resizable_window(hwnd: isize) -> bool {
+    hwnd != 0
+        && IsIconic(hwnd) == 0
+        && ((GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_THICKFRAME) != 0
+}
+
+unsafe fn window_frame_delta(hwnd: isize) -> (i32, i32) {
+    let mut wr = WinRect::default();
+    let mut cr = WinRect::default();
+    if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
+        (
+            ((wr.right - wr.left) - (cr.right - cr.left)).max(0),
+            ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+unsafe fn monitor_work_area(hwnd: isize) -> WinRect {
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if mon != 0 {
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi) != 0 {
+            return mi.rc_work;
+        }
+    }
+    let mut work = WinRect::default();
+    if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut WinRect as *mut c_void, 0) != 0 {
+        return work;
+    }
+    WinRect { left: 0, top: 0, right: 1920, bottom: 1040 }
+}
+
+fn fit_aspect_inside(max_cw: i32, max_ch: i32, aspect: f32, min_cw: f32, min_ch: f32) -> (i32, i32) {
+    let avail_w = (max_cw as f32).max(min_cw);
+    let avail_h = (max_ch as f32).max(min_ch);
+    let (cw_f, ch_f) = if avail_w / avail_h > aspect {
+        (avail_h * aspect, avail_h)
+    } else {
+        (avail_w, avail_w / aspect)
+    };
+    let cw = (cw_f.round() as i32).max(min_cw as i32) & !1;
+    let ch = (ch_f.round() as i32).max(min_ch as i32) & !1;
+    (cw, ch)
+}
+
+unsafe fn sync_unity_resolution(hwnd: isize) {
+    if !is_resizable_window(hwnd) || IN_RESIZE_LOCK.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(h) = HANDLES.get() else { return };
+    let Some(set_res) = h.screen_set_res_fn else { return };
+    let mut cr = WinRect::default();
+    if GetClientRect(hwnd, &mut cr) == 0 {
+        return;
+    }
+    let cw = cr.right - cr.left;
+    let ch = cr.bottom - cr.top;
+    if cw < 320 || ch < 320 {
+        return;
+    }
+    let (uw, uh) = query_screen_size(h);
+    if (uw - cw).abs() > 2 || (uh - ch).abs() > 2 {
+        IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
+        log(&format!("sync_unity_resolution: ({uw}x{uh}) -> ({cw}x{ch})"));
+        set_res(cw, ch, false, h.screen_set_res_m);
+        IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+    }
+}
+
+unsafe fn toggle_aspect_maximize(hwnd: isize) {
+    if !is_resizable_window(hwnd) {
+        return;
+    }
+    let (aspect, min_cw, min_ch) = active_aspect_and_min();
+    let (dw, dh) = window_frame_delta(hwnd);
+    let work = monitor_work_area(hwnd);
+
+    let (nx, ny, cw, ch) = if !PSEUDO_MAXIMIZED.load(Ordering::Relaxed) {
+        let mut wr = WinRect::default();
+        if GetWindowRect(hwnd, &mut wr) != 0 {
+            PRE_MAX_X.store(wr.left, Ordering::Relaxed);
+            PRE_MAX_Y.store(wr.top, Ordering::Relaxed);
+            PRE_MAX_W.store(wr.right - wr.left, Ordering::Relaxed);
+            PRE_MAX_H.store(wr.bottom - wr.top, Ordering::Relaxed);
+        }
+        PSEUDO_MAXIMIZED.store(true, Ordering::Relaxed);
+        let (cw, ch) = fit_aspect_inside(
+            (work.right - work.left) - dw,
+            (work.bottom - work.top) - dh,
+            aspect,
+            min_cw,
+            min_ch,
+        );
+        let nw = cw + dw;
+        let nh = ch + dh;
+        let x = work.left + ((work.right - work.left) - nw) / 2;
+        let y = work.top + ((work.bottom - work.top) - nh) / 2;
+        log(&format!("toggle_aspect_maximize: maximize -> {cw}x{ch} @ ({x},{y})"));
+        (x, y, cw, ch)
+    } else {
+        PSEUDO_MAXIMIZED.store(false, Ordering::Relaxed);
+        let pw = PRE_MAX_W.load(Ordering::Relaxed);
+        let ph = PRE_MAX_H.load(Ordering::Relaxed);
+        let (cw, ch) = if pw > dw && ph > dh {
+            fit_aspect_inside(pw - dw, ph - dh, aspect, min_cw, min_ch)
+        } else if portrait_active() {
+            compute_portrait_size()
+        } else {
+            (
+                SAVED_LANDSCAPE_W.load(Ordering::Relaxed).max(640),
+                SAVED_LANDSCAPE_H.load(Ordering::Relaxed).max(360),
+            )
+        };
+        let x = PRE_MAX_X.load(Ordering::Relaxed);
+        let y = PRE_MAX_Y.load(Ordering::Relaxed);
+        log(&format!("toggle_aspect_maximize: restore -> {cw}x{ch} @ ({x},{y})"));
+        (x, y, cw, ch)
+    };
+
+    IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
+    SetWindowPos(hwnd, 0, nx, ny, cw + dw, ch + dh, SWP_NOZORDER | SWP_NOACTIVATE);
+    if let Some(h) = HANDLES.get() {
+        if let Some(set_res) = h.screen_set_res_fn {
+            set_res(cw, ch, false, h.screen_set_res_m);
+        }
+    }
+    IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+}
+
 unsafe fn apply_window_size(want_portrait: bool) {
     let Some(h) = HANDLES.get() else { return };
     let Some(set_res) = h.screen_set_res_fn else { return };
 
+    PSEUDO_MAXIMIZED.store(false, Ordering::Relaxed);
     set_prevent_reshape(want_portrait);
 
     let (uw, uh) = query_screen_size(h);
@@ -631,7 +818,9 @@ unsafe fn apply_window_size(want_portrait: bool) {
         let lh = SAVED_LANDSCAPE_H.load(Ordering::Relaxed).max(360);
         if (uw, uh) != (lw, lh) {
             log(&format!("apply_window_size(landscape): ({uw}x{uh}) -> ({lw}x{lh})"));
+            IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
             set_res(lw, lh, false, h.screen_set_res_m);
+            IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
         }
     } else {
         if uw >= 960 && uh >= 540 && uw > uh {
@@ -644,7 +833,9 @@ unsafe fn apply_window_size(want_portrait: bool) {
                 "apply_window_size(portrait {}): ({uw}x{uh}) -> ({pw}x{ph})",
                 if USE_9_16.load(Ordering::Relaxed) { "9:16" } else { "3:4" }
             ));
+            IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
             set_res(pw, ph, false, h.screen_set_res_m);
+            IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -1234,18 +1425,22 @@ unsafe extern "C" fn hk_wndproc(
         return 0;
     }
 
-    if msg == WM_SIZING && portrait_active() && lparam != 0 {
+    if msg == WM_APP_SYNC_RES {
+        SYNC_RES_PENDING.store(false, Ordering::Release);
+        sync_unity_resolution(hwnd);
+        return 0;
+    }
+
+    if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MAXIMIZE && is_resizable_window(hwnd) {
+        toggle_aspect_maximize(hwnd);
+        return 0;
+    }
+
+    if msg == WM_SIZING && lparam != 0 && is_resizable_window(hwnd) {
+        PSEUDO_MAXIMIZED.store(false, Ordering::Relaxed);
         let r = &mut *(lparam as *mut WinRect);
-        let mut wr = WinRect::default();
-        let mut cr = WinRect::default();
-        let (dw, dh) = if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
-            ((wr.right - wr.left) - (cr.right - cr.left), (wr.bottom - wr.top) - (cr.bottom - cr.top))
-        } else {
-            (0, 0)
-        };
-        let aspect = target_portrait_aspect();
-        let min_cw = 360.0f32;
-        let min_ch = 480.0f32;
+        let (dw, dh) = window_frame_delta(hwnd);
+        let (aspect, min_cw, min_ch) = active_aspect_and_min();
         let cw = ((r.right - r.left) - dw) as f32;
         let ch = ((r.bottom - r.top) - dh) as f32;
 
@@ -1294,6 +1489,37 @@ unsafe extern "C" fn hk_wndproc(
             _ => {}
         }
         return 1;
+    }
+
+    if msg == WM_WINDOWPOSCHANGING
+        && lparam != 0
+        && !IN_RESIZE_LOCK.load(Ordering::Relaxed)
+        && is_resizable_window(hwnd)
+    {
+        let wp = &mut *(lparam as *mut WindowPos);
+        if (wp.flags & SWP_NOSIZE) == 0 {
+            let (dw, dh) = window_frame_delta(hwnd);
+            let cw = wp.cx - dw;
+            let ch = wp.cy - dh;
+            if cw > 0 && ch > 0 {
+                let (aspect, min_cw, min_ch) = active_aspect_and_min();
+                if (((cw as f32) / (ch as f32)) - aspect).abs() > 0.015 {
+                    let (ncw, nch) = fit_aspect_inside(cw, ch, aspect, min_cw, min_ch);
+                    wp.cx = ncw + dw;
+                    wp.cy = nch + dh;
+                    PSEUDO_MAXIMIZED.store(false, Ordering::Relaxed);
+                    if !SYNC_RES_PENDING.swap(true, Ordering::AcqRel) {
+                        PostMessageW(hwnd, WM_APP_SYNC_RES, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    if msg == WM_EXITSIZEMOVE && is_resizable_window(hwnd) {
+        if !SYNC_RES_PENDING.swap(true, Ordering::AcqRel) {
+            PostMessageW(hwnd, WM_APP_SYNC_RES, 0, 0);
+        }
     }
 
     if let Some(d) = H_WNDPROC.get() {
