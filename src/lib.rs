@@ -57,6 +57,8 @@ extern "system" {
 const SPI_GETWORKAREA: u32 = 0x0030;
 const WM_CLOSE: u32 = 0x0010;
 const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_SIZING: u32 = 0x0214;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
@@ -156,6 +158,8 @@ static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CFG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static CFG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAST_CFG_MTIME: OnceLock<Mutex<Option<std::time::SystemTime>>> = OnceLock::new();
+static REAPPLY_RT_TICKS: AtomicI32 = AtomicI32::new(0);
 
 static PORTRAIT_ENABLED: AtomicBool = AtomicBool::new(true);
 static USE_9_16: AtomicBool = AtomicBool::new(true);
@@ -513,10 +517,24 @@ impl Config {
     }
 }
 
+fn cfg_mtime() -> Option<std::time::SystemTime> {
+    let p = CFG_PATH.get()?;
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn record_cfg_mtime() {
+    let mt = cfg_mtime();
+    let lock = LAST_CFG_MTIME.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = mt;
+    }
+}
+
 fn load_config() {
     let p = exe_dir().join("uma_portrait.cfg");
     let _ = CFG_PATH.set(p.clone());
     let _ = CFG_LOCK.set(Mutex::new(()));
+    let _ = LAST_CFG_MTIME.set(Mutex::new(None));
     match std::fs::read_to_string(&p) {
         Ok(text) => {
             let cfg = Config::parse(&text);
@@ -548,6 +566,7 @@ fn load_config() {
                     HAVE_CFG_LANDSCAPE.store(true, Ordering::Relaxed);
                 }
             }
+            record_cfg_mtime();
             log(&format!(
                 "config loaded from {}: portrait={} aspect={} topmost={} portrait_rect=({:?},{:?},{:?}x{:?}) landscape_rect=({:?},{:?},{:?}x{:?})",
                 p.display(),
@@ -578,7 +597,58 @@ fn save_config() {
     if let Ok(_g) = lock.lock() {
         if let Err(e) = std::fs::write(p, content) {
             log(&format!("failed to save config to {}: {e}", p.display()));
+        } else {
+            record_cfg_mtime();
         }
+    }
+}
+
+fn poll_external_config(hwnd: isize) {
+    let Some(p) = CFG_PATH.get() else { return };
+    let cur_mt = cfg_mtime();
+    if cur_mt.is_none() {
+        return;
+    }
+    let changed_mt = LAST_CFG_MTIME
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|g| *g != cur_mt)
+        .unwrap_or(false);
+    if !changed_mt {
+        return;
+    }
+    let lock = CFG_LOCK.get_or_init(|| Mutex::new(()));
+    let Ok(_g) = lock.lock() else { return };
+    let Ok(text) = std::fs::read_to_string(p) else { return };
+    record_cfg_mtime();
+
+    let cfg = Config::parse(&text);
+    let prev_portrait = PORTRAIT_ENABLED.swap(cfg.portrait_enabled, Ordering::SeqCst);
+    let prev_9_16 = USE_9_16.swap(cfg.use_9_16, Ordering::SeqCst);
+    let prev_top = ALWAYS_ON_TOP.swap(cfg.always_on_top, Ordering::SeqCst);
+
+    let reset_rects = cfg.portrait_w.is_none() && cfg.portrait_h.is_none() && cfg.portrait_x.is_none() && cfg.portrait_y.is_none();
+    if reset_rects {
+        SAVED_PORTRAIT_X.store(i32::MIN, Ordering::Relaxed);
+        SAVED_PORTRAIT_Y.store(i32::MIN, Ordering::Relaxed);
+        SAVED_PORTRAIT_W.store(0, Ordering::Relaxed);
+        SAVED_PORTRAIT_H.store(0, Ordering::Relaxed);
+        SAVED_LANDSCAPE_X.store(i32::MIN, Ordering::Relaxed);
+        SAVED_LANDSCAPE_Y.store(i32::MIN, Ordering::Relaxed);
+        HAVE_CFG_LANDSCAPE.store(false, Ordering::Relaxed);
+    }
+
+    if prev_portrait != cfg.portrait_enabled || prev_9_16 != cfg.use_9_16 || reset_rects {
+        log(&format!(
+            "config hot-reload: portrait={} aspect={} reset_rects={reset_rects}",
+            cfg.portrait_enabled,
+            if cfg.use_9_16 { "9:16" } else { "3:4" },
+        ));
+        unsafe { PostMessageW(hwnd, WM_APP_APPLY, 0, 0) };
+    }
+    if prev_top != cfg.always_on_top {
+        log(&format!("config hot-reload: always_on_top={}", cfg.always_on_top));
+        unsafe { PostMessageW(hwnd, WM_APP_TOPMOST, 0, 0) };
     }
 }
 
@@ -1213,7 +1283,21 @@ unsafe fn apply_window_size(want_portrait: bool) {
                 "apply_window_size(portrait {}): ({uw}x{uh}) -> ({pw}x{ph})",
                 if USE_9_16.load(Ordering::Relaxed) { "9:16" } else { "3:4" }
             ));
+            SAVED_PORTRAIT_W.store(pw, Ordering::Relaxed);
+            SAVED_PORTRAIT_H.store(ph, Ordering::Relaxed);
             IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
+            if is_resizable_window(hwnd) {
+                let (dw, dh) = window_frame_delta(hwnd);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    pw + dw,
+                    ph + dh,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             set_res(pw, ph, false, h.screen_set_res_m);
             IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
             resized = true;
@@ -1266,11 +1350,7 @@ unsafe fn set_uidata_blit_cams_enabled(h: &RuntimeHandles, steam_ui: *mut c_void
 
 unsafe fn compute_portrait_center_rect(h: &RuntimeHandles) -> (Rect, i32, i32) {
     let (uw, uh) = query_screen_size(h);
-    let eff_aspect = if uw > 0 && uh > 0 && uw < uh {
-        (uw as f32) / (uh as f32)
-    } else {
-        target_portrait_aspect()
-    };
+    let eff_aspect = target_portrait_aspect();
     let rect = Rect {
         x: 0.0,
         y: 0.0,
@@ -1784,12 +1864,29 @@ unsafe extern "C" fn hk_wndproc(
         }
     }
 
+    // Prevent F10 from activating Windows' modal system menu loop.
+    if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wparam == VK_F10 as usize {
+        return 0;
+    }
+
     if msg == WM_APP_TICK {
-        if portrait_active() {
-            let ui = LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void;
-            if !ui.is_null() {
-                enforce_portrait_buttons(ui);
+        let ui = LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void;
+        let ticks = REAPPLY_RT_TICKS.load(Ordering::Relaxed);
+        if ticks > 0 {
+            REAPPLY_RT_TICKS.store(ticks - 1, Ordering::Relaxed);
+            if (ticks == 3 || ticks == 1) && !ui.is_null() && is_unity_alive(ui) {
+                let want_portrait = portrait_active();
+                apply_ui_state(ui, want_portrait);
+                if let Some(h) = HANDLES.get() {
+                    if let Some(create_rt) = h.ui_create_rt_fn {
+                        create_rt(ui, h.ui_create_rt_m);
+                    }
+                }
+                call_adjust_safe_area(ui);
             }
+        }
+        if portrait_active() && !ui.is_null() {
+            enforce_portrait_buttons(ui);
         }
         return 0;
     }
@@ -1799,8 +1896,9 @@ unsafe extern "C" fn hk_wndproc(
         log(&format!("WM_APP_APPLY: want_portrait={want_portrait}"));
         set_prevent_reshape(want_portrait);
         apply_window_size(want_portrait);
+        REAPPLY_RT_TICKS.store(4, Ordering::Relaxed);
         let ui = LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void;
-        if !ui.is_null() {
+        if !ui.is_null() && is_unity_alive(ui) {
             if want_portrait {
                 close_steam_dialog_if_alive(ui);
             }
@@ -2376,6 +2474,9 @@ fn hotkey_loop() {
         tick_count = tick_count.wrapping_add(1);
         if tick_count % 3 == 0 {
             unsafe { PostMessageW(hwnd, WM_APP_TICK, 0, 0) };
+        }
+        if tick_count % 4 == 0 {
+            poll_external_config(hwnd);
         }
         let fg = unsafe { GetForegroundWindow() };
         if fg != hwnd {
