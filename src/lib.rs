@@ -173,6 +173,24 @@ static LAST_RT_W: AtomicI32 = AtomicI32::new(0);
 static WIRED_HEADER: AtomicUsize = AtomicUsize::new(0);
 static WIRED_SM_FOOTER: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_SMF_SETUP: AtomicBool = AtomicBool::new(false);
+static WIRED_CIRCLE_CHAT: AtomicUsize = AtomicUsize::new(0);
+static LOGGED_CC_UPDATE_ITEM_REQ: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Default, Debug)]
+struct UiElemRect {
+    anchored: Vec2,
+    size_delta: Vec2,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct CircleChatLayout {
+    stamp: Option<UiElemRect>,
+    item_req: Option<UiElemRect>,
+    share: Option<UiElemRect>,
+    input: Option<UiElemRect>,
+}
+
+static CC_ORIG_LAYOUT: OnceLock<Mutex<Option<(usize, CircleChatLayout)>>> = OnceLock::new();
 static GAME_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_UI_MANAGER: AtomicUsize = AtomicUsize::new(0);
 static SAVED_PORTRAIT_X: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -219,6 +237,8 @@ type FnTopMenuSetupPos = unsafe extern "C" fn(*mut c_void, *const c_void);
 type FnReserveRightDialog = unsafe extern "C" fn(*const c_void);
 type FnInstantiateDialog = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
 type FnTitleOriMoveNext = unsafe extern "C" fn(*mut c_void, *const c_void) -> bool;
+type FnCircleChatVoid = unsafe extern "C" fn(*mut c_void, *const c_void);
+type FnDialogGetEnum = unsafe extern "C" fn(*mut c_void, *const c_void) -> i32;
 
 static H_SET_BLIT_RECT: OnceLock<GenericDetour<FnSetBlitRect>> = OnceLock::new();
 static H_CREATE_RT: OnceLock<GenericDetour<FnCreateRT>> = OnceLock::new();
@@ -246,6 +266,13 @@ static H_TOPMENU_SETUP_POS: OnceLock<GenericDetour<FnTopMenuSetupPos>> = OnceLoc
 static H_RESERVE_RIGHT_DIALOG: OnceLock<GenericDetour<FnReserveRightDialog>> = OnceLock::new();
 static H_INSTANTIATE_DIALOG: OnceLock<GenericDetour<FnInstantiateDialog>> = OnceLock::new();
 static H_TITLE_ORI_MOVENEXT: OnceLock<GenericDetour<FnTitleOriMoveNext>> = OnceLock::new();
+static H_CC_INIT: OnceLock<GenericDetour<FnCircleChatVoid>> = OnceLock::new();
+static H_CC_SETTING_PARTNER: OnceLock<GenericDetour<FnCircleChatVoid>> = OnceLock::new();
+static H_CC_UPDATE_ITEM_REQ: OnceLock<GenericDetour<FnCircleChatVoid>> = OnceLock::new();
+static H_CC_ON_CLICK_ITEM_REQ: OnceLock<GenericDetour<FnCircleChatVoid>> = OnceLock::new();
+static H_DCIR_FORM_TYPE: OnceLock<GenericDetour<FnDialogGetEnum>> = OnceLock::new();
+static H_DCIRT_FORM_TYPE: OnceLock<GenericDetour<FnDialogGetEnum>> = OnceLock::new();
+static H_DCIRD_FORM_TYPE: OnceLock<GenericDetour<FnDialogGetEnum>> = OnceLock::new();
 
 struct RuntimeHandles {
     runtime_invoke: Option<FnRuntimeInvoke>,
@@ -339,6 +366,24 @@ struct RuntimeHandles {
     off_uidata_blit_cam: Option<usize>,
     off_uidata_left_rect: Option<usize>,
     off_uidata_right_rect: Option<usize>,
+    // CircleChat & RectTransform handles
+    comp_get_tf_fn: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void>,
+    comp_get_tf_m: Method,
+    rt_get_anchored_fn: Option<unsafe extern "C" fn(*mut c_void, *mut Vec2, *const c_void)>,
+    rt_get_anchored_m: Method,
+    rt_set_anchored_fn: Option<unsafe extern "C" fn(*mut c_void, *const Vec2, *const c_void)>,
+    rt_set_anchored_m: Method,
+    rt_get_size_delta_fn: Option<unsafe extern "C" fn(*mut c_void, *mut Vec2, *const c_void)>,
+    rt_get_size_delta_m: Method,
+    rt_set_size_delta_fn: Option<unsafe extern "C" fn(*mut c_void, *const Vec2, *const c_void)>,
+    rt_set_size_delta_m: Method,
+    m_cc_on_click_item_req: Method,
+    off_cc_item_req_btn: Option<usize>,
+    off_cc_stamp_btn: Option<usize>,
+    off_cc_share_btn: Option<usize>,
+    off_cc_input: Option<usize>,
+    off_cc_item_req_badge: Option<usize>,
+    off_cc_is_toggle: Option<usize>,
 }
 
 // Raw IL2CPP MethodInfo pointers and resolved function pointers are immutable after init.
@@ -2437,6 +2482,221 @@ unsafe extern "C" fn hk_title_ori_movenext(this_enum: *mut c_void, method: *cons
     }
 }
 
+unsafe fn read_comp_rect(h: &RuntimeHandles, comp: *mut c_void) -> Option<UiElemRect> {
+    if !is_unity_alive(comp) {
+        return None;
+    }
+    let get_tf = h.comp_get_tf_fn?;
+    let get_anc = h.rt_get_anchored_fn?;
+    let get_sd = h.rt_get_size_delta_fn?;
+    let tf = get_tf(comp, h.comp_get_tf_m);
+    if !is_unity_alive(tf) {
+        return None;
+    }
+    let mut anchored = Vec2::default();
+    let mut size_delta = Vec2::default();
+    get_anc(tf, &mut anchored, h.rt_get_anchored_m);
+    get_sd(tf, &mut size_delta, h.rt_get_size_delta_m);
+    Some(UiElemRect {
+        anchored,
+        size_delta,
+    })
+}
+
+unsafe fn write_comp_rect(h: &RuntimeHandles, comp: *mut c_void, r: UiElemRect) {
+    if !is_unity_alive(comp) {
+        return;
+    }
+    let (Some(get_tf), Some(set_anc), Some(set_sd)) =
+        (h.comp_get_tf_fn, h.rt_set_anchored_fn, h.rt_set_size_delta_fn)
+    else {
+        return;
+    };
+    let tf = get_tf(comp, h.comp_get_tf_m);
+    if !is_unity_alive(tf) {
+        return;
+    }
+    set_anc(tf, &r.anchored, h.rt_set_anchored_m);
+    set_sd(tf, &r.size_delta, h.rt_set_size_delta_m);
+}
+
+unsafe fn read_field_ptr(obj: *mut c_void, off: Option<usize>) -> *mut c_void {
+    match off {
+        Some(o) if !obj.is_null() => *((obj as *const u8).add(o) as *const *mut c_void),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+unsafe fn snapshot_cc_layout(h: &RuntimeHandles, cc: *mut c_void) -> CircleChatLayout {
+    CircleChatLayout {
+        stamp: read_comp_rect(h, read_field_ptr(cc, h.off_cc_stamp_btn)),
+        item_req: read_comp_rect(h, read_field_ptr(cc, h.off_cc_item_req_btn)),
+        share: read_comp_rect(h, read_field_ptr(cc, h.off_cc_share_btn)),
+        input: read_comp_rect(h, read_field_ptr(cc, h.off_cc_input)),
+    }
+}
+
+unsafe fn restore_cc_layout(h: &RuntimeHandles, cc: *mut c_void, layout: CircleChatLayout) {
+    if let Some(r) = layout.stamp {
+        write_comp_rect(h, read_field_ptr(cc, h.off_cc_stamp_btn), r);
+    }
+    if let Some(r) = layout.item_req {
+        write_comp_rect(h, read_field_ptr(cc, h.off_cc_item_req_btn), r);
+    }
+    if let Some(r) = layout.share {
+        write_comp_rect(h, read_field_ptr(cc, h.off_cc_share_btn), r);
+    }
+    if let Some(r) = layout.input {
+        write_comp_rect(h, read_field_ptr(cc, h.off_cc_input), r);
+    }
+}
+
+unsafe fn ensure_cc_item_request_button(h: &RuntimeHandles, cc: *mut c_void, tag: &str) {
+    let btn = read_field_ptr(cc, h.off_cc_item_req_btn);
+    if !is_unity_alive(btn) {
+        return;
+    }
+    if WIRED_CIRCLE_CHAT.load(Ordering::Relaxed) != cc as usize {
+        let label = format!("CircleChat._itemRequestButton -> OnClickItemRequest ({tag})");
+        if wire_button_on_click(h, btn, cc, h.m_cc_on_click_item_req, &label) {
+            WIRED_CIRCLE_CHAT.store(cc as usize, Ordering::Relaxed);
+        }
+    }
+    set_component_go_active(h, btn, true);
+    set_selectable_interactable(h, btn, true);
+}
+
+unsafe extern "C" fn hk_cc_init(this_cc: *mut c_void, method: *const c_void) {
+    WIRED_CIRCLE_CHAT.store(0, Ordering::Relaxed);
+    LOGGED_CC_UPDATE_ITEM_REQ.store(false, Ordering::Relaxed);
+
+    let pre = if is_unity_alive(this_cc) {
+        HANDLES.get().map(|h| {
+            let layout = snapshot_cc_layout(h, this_cc);
+            let slot = CC_ORIG_LAYOUT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((this_cc as usize, layout));
+            }
+            layout
+        })
+    } else {
+        None
+    };
+
+    if let Some(d) = H_CC_INIT.get() {
+        d.call(this_cc, method);
+    }
+
+    if portrait_active() && is_unity_alive(this_cc) {
+        if let Some(h) = HANDLES.get() {
+            let post = snapshot_cc_layout(h, this_cc);
+            let btn = read_field_ptr(this_cc, h.off_cc_item_req_btn);
+            let act_str = get_component_active_self(h, btn);
+            log(&format!(
+                "CircleChat.Initialize: itemReq.activeSelf={act_str} pre={pre:?} post={post:?}"
+            ));
+            if let Some(orig) = pre {
+                restore_cc_layout(h, this_cc, orig);
+            }
+            ensure_cc_item_request_button(h, this_cc, "Initialize");
+        }
+    }
+}
+
+unsafe extern "C" fn hk_cc_setting_partner(this_cc: *mut c_void, method: *const c_void) {
+    if let Some(d) = H_CC_SETTING_PARTNER.get() {
+        d.call(this_cc, method);
+    }
+    if portrait_active() && is_unity_alive(this_cc) {
+        if let Some(h) = HANDLES.get() {
+            let saved = CC_ORIG_LAYOUT
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| *g);
+            if let Some((ptr, layout)) = saved {
+                if ptr == this_cc as usize {
+                    restore_cc_layout(h, this_cc, layout);
+                }
+            }
+            ensure_cc_item_request_button(h, this_cc, "SettingPartnerShareButton");
+        }
+    }
+}
+
+unsafe extern "C" fn hk_cc_update_item_req(this_cc: *mut c_void, method: *const c_void) {
+    if let Some(d) = H_CC_UPDATE_ITEM_REQ.get() {
+        d.call(this_cc, method);
+    }
+    if portrait_active() && is_unity_alive(this_cc) {
+        if let Some(h) = HANDLES.get() {
+            ensure_cc_item_request_button(h, this_cc, "UpdateItemRequestStatus");
+            if !LOGGED_CC_UPDATE_ITEM_REQ.swap(true, Ordering::Relaxed) {
+                let btn = read_field_ptr(this_cc, h.off_cc_item_req_btn);
+                let badge = read_field_ptr(this_cc, h.off_cc_item_req_badge);
+                log(&format!(
+                    "CircleChat.UpdateItemRequestStatus: itemReq.activeSelf={} badge.activeSelf={}",
+                    get_component_active_self(h, btn),
+                    get_component_active_self(h, badge),
+                ));
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn hk_cc_on_click_item_req(this_cc: *mut c_void, method: *const c_void) {
+    let is_toggle = HANDLES
+        .get()
+        .and_then(|h| h.off_cc_is_toggle)
+        .filter(|_| !this_cc.is_null())
+        .map(|o| *((this_cc as *const u8).add(o) as *const u8) != 0);
+    log(&format!(
+        "CircleChat.OnClickItemRequest clicked (portrait_active={}, is_toggle={is_toggle:?})",
+        portrait_active()
+    ));
+    if let Some(d) = H_CC_ON_CLICK_ITEM_REQ.get() {
+        d.call(this_cc, method);
+    }
+}
+
+unsafe extern "C" fn hk_dcir_form_type(this_dlg: *mut c_void, method: *const c_void) -> i32 {
+    let raw = H_DCIR_FORM_TYPE
+        .get()
+        .map(|d| d.call(this_dlg, method))
+        .unwrap_or(9);
+    let eff = if portrait_active() && raw == 12 { 9 } else { raw };
+    log(&format!(
+        "DialogCircleItemRequest.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
+        portrait_active()
+    ));
+    eff
+}
+
+unsafe extern "C" fn hk_dcirt_form_type(this_dlg: *mut c_void, method: *const c_void) -> i32 {
+    let raw = H_DCIRT_FORM_TYPE
+        .get()
+        .map(|d| d.call(this_dlg, method))
+        .unwrap_or(9);
+    let eff = if portrait_active() && raw == 12 { 9 } else { raw };
+    log(&format!(
+        "DialogCircleItemRequestToggle.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
+        portrait_active()
+    ));
+    eff
+}
+
+unsafe extern "C" fn hk_dcird_form_type(this_dlg: *mut c_void, method: *const c_void) -> i32 {
+    let raw = H_DCIRD_FORM_TYPE
+        .get()
+        .map(|d| d.call(this_dlg, method))
+        .unwrap_or(9);
+    let eff = if portrait_active() && raw == 12 { 9 } else { raw };
+    log(&format!(
+        "DialogCircleItemRequestDetail.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
+        portrait_active()
+    ));
+    eff
+}
+
 unsafe fn install_detour<T: retour::Function>(
     name: &str,
     target: *const c_void,
@@ -2625,6 +2885,11 @@ fn boot() {
         let k_dhm = api.find_class(dom, "Gallop", "DialogHomeMenuMain");
         let k_sm_log = api.find_class(dom, "Gallop", "SingleModeLogDialog");
         let k_btn = api.find_class(dom, "Gallop", "ButtonCommon");
+        let k_rt = api.find_class(dom, "UnityEngine", "RectTransform");
+        let k_cc = api.find_class(dom, "Gallop", "CircleChat");
+        let k_dcir = api.find_class(dom, "Gallop", "DialogCircleItemRequest");
+        let k_dcirt = api.find_class(dom, "Gallop", "DialogCircleItemRequestToggle");
+        let k_dcird = api.find_class(dom, "Gallop", "DialogCircleItemRequestDetail");
 
         let m_input_mp = api.method(k_input, "get_mousePosition_Injected", 1);
         let m_cam_pw = api.method(k_cam, "get_pixelWidth", 0);
@@ -2632,6 +2897,12 @@ fn boot() {
         let m_cam_s2w = api.method(k_cam, "ScreenToWorldPoint_Injected", 3);
         let m_tf_inv = api.method(k_tf, "InverseTransformPoint_Injected", 2);
         let m_comp_go = api.method(k_comp, "get_gameObject", 0);
+        let m_comp_tf = api.method(k_comp, "get_transform", 0);
+        let m_rt_get_anc = api.method(k_rt, "get_anchoredPosition_Injected", 1);
+        let m_rt_set_anc = api.method(k_rt, "set_anchoredPosition_Injected", 1);
+        let m_rt_get_sd = api.method(k_rt, "get_sizeDelta_Injected", 1);
+        let m_rt_set_sd = api.method(k_rt, "set_sizeDelta_Injected", 1);
+        let m_cc_on_click_item_req = api.method(k_cc, "OnClickItemRequest", 0);
         let m_go_act = api.method(k_go, "get_activeSelf", 0);
         let m_go_set_act = api.method(k_go, "SetActive", 1);
         let m_sel_set_int = api.method(k_sel, "set_interactable", 1);
@@ -2858,6 +3129,38 @@ fn boot() {
             off_uidata_blit_cam: api.instance_field_offset(k_uidata, "_uiToFrameBufferBlitCamera"),
             off_uidata_left_rect: api.instance_field_offset(k_uidata, "LEFT_RECT"),
             off_uidata_right_rect: api.instance_field_offset(k_uidata, "RIGHT_RECT"),
+            comp_get_tf_fn: {
+                let p = Api::method_ptr_of(m_comp_tf);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            comp_get_tf_m: m_comp_tf,
+            rt_get_anchored_fn: {
+                let p = Api::method_ptr_of(m_rt_get_anc);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            rt_get_anchored_m: m_rt_get_anc,
+            rt_set_anchored_fn: {
+                let p = Api::method_ptr_of(m_rt_set_anc);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            rt_set_anchored_m: m_rt_set_anc,
+            rt_get_size_delta_fn: {
+                let p = Api::method_ptr_of(m_rt_get_sd);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            rt_get_size_delta_m: m_rt_get_sd,
+            rt_set_size_delta_fn: {
+                let p = Api::method_ptr_of(m_rt_set_sd);
+                if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+            },
+            rt_set_size_delta_m: m_rt_set_sd,
+            m_cc_on_click_item_req,
+            off_cc_item_req_btn: api.instance_field_offset(k_cc, "_itemRequestButton"),
+            off_cc_stamp_btn: api.instance_field_offset(k_cc, "_stampButton"),
+            off_cc_share_btn: api.instance_field_offset(k_cc, "_sharePartnerButton"),
+            off_cc_input: api.instance_field_offset(k_cc, "_input"),
+            off_cc_item_req_badge: api.instance_field_offset(k_cc, "_itemReqBadge"),
+            off_cc_is_toggle: api.instance_field_offset(k_cc, "_isCircleItemRequestToggle"),
         };
 
         log(&format!(
@@ -3039,6 +3342,48 @@ fn boot() {
             api.method_ptr(k_tvc_ori, "MoveNext", 0),
             hk_title_ori_movenext as FnTitleOriMoveNext,
             &H_TITLE_ORI_MOVENEXT,
+        );
+        install_detour(
+            "CircleChat.Initialize",
+            api.method_ptr(k_cc, "Initialize", 0),
+            hk_cc_init as FnCircleChatVoid,
+            &H_CC_INIT,
+        );
+        install_detour(
+            "CircleChat.SettingPartnerShareButton",
+            api.method_ptr(k_cc, "SettingPartnerShareButton", 0),
+            hk_cc_setting_partner as FnCircleChatVoid,
+            &H_CC_SETTING_PARTNER,
+        );
+        install_detour(
+            "CircleChat.UpdateItemRequestStatus",
+            api.method_ptr(k_cc, "UpdateItemRequestStatus", 0),
+            hk_cc_update_item_req as FnCircleChatVoid,
+            &H_CC_UPDATE_ITEM_REQ,
+        );
+        install_detour(
+            "CircleChat.OnClickItemRequest",
+            api.method_ptr(k_cc, "OnClickItemRequest", 0),
+            hk_cc_on_click_item_req as FnCircleChatVoid,
+            &H_CC_ON_CLICK_ITEM_REQ,
+        );
+        install_detour(
+            "DialogCircleItemRequest.GetFormType",
+            api.method_ptr(k_dcir, "GetFormType", 0),
+            hk_dcir_form_type as FnDialogGetEnum,
+            &H_DCIR_FORM_TYPE,
+        );
+        install_detour(
+            "DialogCircleItemRequestToggle.GetFormType",
+            api.method_ptr(k_dcirt, "GetFormType", 0),
+            hk_dcirt_form_type as FnDialogGetEnum,
+            &H_DCIRT_FORM_TYPE,
+        );
+        install_detour(
+            "DialogCircleItemRequestDetail.GetFormType",
+            api.method_ptr(k_dcird, "GetFormType", 0),
+            hk_dcird_form_type as FnDialogGetEnum,
+            &H_DCIRD_FORM_TYPE,
         );
 
         (api.thread_detach)(thread);
