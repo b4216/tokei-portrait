@@ -38,10 +38,18 @@ extern "system" {
     fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const c_char) -> *mut c_void;
     fn GetModuleFileNameW(h_module: HMODULE, lp_filename: *mut u16, n_size: u32) -> u32;
     fn DisableThreadLibraryCalls(h_lib_module: HMODULE) -> i32;
+    fn GetCurrentProcessId() -> u32;
 }
 
 #[link(name = "user32")]
 extern "system" {
+    fn FindWindowExW(
+        hwnd_parent: isize,
+        hwnd_child_after: isize,
+        lpsz_class: *const u16,
+        lpsz_window: *const u16,
+    ) -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
     fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
     fn GetClientRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
     fn SetWindowPos(hwnd: isize, hwnd_insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
@@ -3119,6 +3127,36 @@ fn hotkey_loop() {
     }
 }
 
+fn has_unity_window() -> bool {
+    let cls: Vec<u16> = "UnityWndClass\0".encode_utf16().collect();
+    let me = unsafe { GetCurrentProcessId() };
+    let mut hwnd: isize = 0;
+    loop {
+        hwnd = unsafe { FindWindowExW(0, hwnd, cls.as_ptr(), std::ptr::null()) };
+        if hwnd == 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == me {
+            return true;
+        }
+    }
+}
+
+fn wait_for_unity_window(timeout_ms: u64) -> bool {
+    let mut waited = 0u64;
+    while !has_unity_window() {
+        std::thread::sleep(Duration::from_millis(100));
+        waited += 100;
+        if waited >= timeout_ms {
+            return false;
+        }
+    }
+    log(&format!("UnityWndClass ready ({waited}ms)"));
+    true
+}
+
 fn boot() {
     init_log();
     load_config();
@@ -3138,6 +3176,14 @@ fn boot() {
     };
     log(&format!("GameAssembly.dll base = {:p}", ga));
 
+    // Wait for Unity's window before touching IL2CPP so il2cpp_init() + GC_allow_register_threads()
+    // have already run.
+    if !wait_for_unity_window(60_000) {
+        log("ERROR: timed out waiting for UnityWndClass");
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+
     let api = match unsafe { Api::load(ga) } {
         Ok(a) => a,
         Err(e) => {
@@ -3148,7 +3194,9 @@ fn boot() {
 
     let mut dwait = 0u64;
     let dom = loop {
-        let d = unsafe { (api.domain_get)() };
+        let d = seh::guard("uma_portrait::domain_get", std::ptr::null_mut(), || unsafe {
+            (api.domain_get)()
+        });
         if !d.is_null() {
             break d;
         }
@@ -3160,8 +3208,6 @@ fn boot() {
         }
     };
 
-    // Wait for IL2CPP domain & let assembly metadata settle before attaching.
-    std::thread::sleep(Duration::from_millis(1500));
     let thread = unsafe { (api.thread_attach)(dom) };
     if thread.is_null() {
         log("ERROR: il2cpp_thread_attach returned null");
@@ -3169,7 +3215,9 @@ fn boot() {
     }
     let mut cwait = 0u64;
     let k_ui = loop {
-        let k = unsafe { api.find_class(dom, "Gallop", "UIManager") };
+        let k = seh::guard("uma_portrait::find_class", std::ptr::null_mut(), || unsafe {
+            api.find_class(dom, "Gallop", "UIManager")
+        });
         if !k.is_null() {
             break k;
         }
@@ -3183,7 +3231,7 @@ fn boot() {
     };
     std::thread::sleep(Duration::from_millis(500));
 
-    unsafe {
+    seh::guard_void("uma_portrait::install", || unsafe {
         let k_steam = api.find_class(dom, "Gallop", "SteamUIManager");
         let k_uidata = api.find_nested_class(k_steam, "UIData");
         let k_resize = api.find_class(dom, "Gallop", "StandaloneWindowResize");
@@ -3297,7 +3345,6 @@ fn boot() {
         let p_sh = Api::method_ptr_of(m_sh);
         if p_sw.is_null() || p_sh.is_null() {
             log("ERROR: missing UnityEngine.Screen.get_width/get_height");
-            (api.thread_detach)(thread);
             return;
         }
 
@@ -3732,6 +3779,8 @@ fn boot() {
             &H_DCIRD_FORM_TYPE,
         );
 
+    });
+    unsafe {
         (api.thread_detach)(thread);
     }
 
