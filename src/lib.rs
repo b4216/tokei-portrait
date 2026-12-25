@@ -10,12 +10,14 @@
 //!
 //! Exports `DllMain` only (intentionally does NOT export `hachimi_init`).
 
+mod seh;
+
 use retour::GenericDetour;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -45,6 +47,9 @@ extern "system" {
     fn SetWindowPos(hwnd: isize, hwnd_insert_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
+    fn IsZoomed(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
     fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
     fn MonitorFromRect(lprc: *const WinRect, dw_flags: u32) -> isize;
     fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
@@ -55,13 +60,21 @@ extern "system" {
 }
 
 const SPI_GETWORKAREA: u32 = 0x0030;
+const WM_SIZE: u32 = 0x0005;
+const WM_ACTIVATE: u32 = 0x0006;
 const WM_CLOSE: u32 = 0x0010;
+const WM_ACTIVATEAPP: u32 = 0x001C;
+const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_SIZING: u32 = 0x0214;
+const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
+const HTCAPTION: usize = 2;
+const SW_RESTORE: i32 = 9;
 const WM_APP_APPLY: u32 = 0x8001;
 const WM_APP_TICK: u32 = 0x8002;
 const WM_APP_SYNC_RES: u32 = 0x8003;
@@ -73,6 +86,7 @@ const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_HIDEWINDOW: u32 = 0x0080;
 const GWL_STYLE: i32 = -16;
 const WS_THICKFRAME: u32 = 0x0004_0000;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -108,6 +122,23 @@ struct WindowPos {
     cx: i32,
     cy: i32,
     flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MinMaxInfo {
+    pt_reserved: WinPoint,
+    pt_max_size: WinPoint,
+    pt_max_position: WinPoint,
+    pt_min_track_size: WinPoint,
+    pt_max_track_size: WinPoint,
 }
 
 #[repr(C)]
@@ -193,6 +224,12 @@ struct CircleChatLayout {
 static CC_ORIG_LAYOUT: OnceLock<Mutex<Option<(usize, CircleChatLayout)>>> = OnceLock::new();
 static GAME_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_UI_MANAGER: AtomicUsize = AtomicUsize::new(0);
+static LAST_UI_MANAGER_HANDLE: AtomicU32 = AtomicU32::new(0);
+static APP_ACTIVE: AtomicBool = AtomicBool::new(true);
+static FOCUS_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SYNC_W: AtomicI32 = AtomicI32::new(0);
+static LAST_SYNC_H: AtomicI32 = AtomicI32::new(0);
+static LAST_SYNC_MS: AtomicU64 = AtomicU64::new(0);
 static SAVED_PORTRAIT_X: AtomicI32 = AtomicI32::new(i32::MIN);
 static SAVED_PORTRAIT_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 static SAVED_PORTRAIT_W: AtomicI32 = AtomicI32::new(0);
@@ -202,6 +239,7 @@ static SAVED_LANDSCAPE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 static SAVED_LANDSCAPE_W: AtomicI32 = AtomicI32::new(1280);
 static SAVED_LANDSCAPE_H: AtomicI32 = AtomicI32::new(720);
 static IN_RESIZE_LOCK: AtomicBool = AtomicBool::new(false);
+static IN_SIZEMOVE: AtomicBool = AtomicBool::new(false);
 static SYNC_RES_PENDING: AtomicBool = AtomicBool::new(false);
 static PSEUDO_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 static PRE_MAX_X: AtomicI32 = AtomicI32::new(0);
@@ -278,6 +316,9 @@ struct RuntimeHandles {
     runtime_invoke: Option<FnRuntimeInvoke>,
     field_static_get_value: Option<FnFieldStaticGetValue>,
     field_static_set_value: Option<FnFieldStaticSetValue>,
+    gchandle_new_weakref: Option<FnGcHandleNewWeakRef>,
+    gchandle_get_target: Option<FnGcHandleGetTarget>,
+    gchandle_free: Option<FnGcHandleFree>,
     f_screen_is_vertical: Field,
     f_open_right_reserved: Field,
     screen_get_width_fn: unsafe extern "C" fn(*const c_void) -> i32,
@@ -756,6 +797,9 @@ type FnRuntimeClassInit = unsafe extern "C" fn(Class);
 type FnRuntimeInvoke = unsafe extern "C" fn(Method, Object, *mut *mut c_void, *mut Object) -> Object;
 type FnObjectNew = unsafe extern "C" fn(Class) -> Object;
 type FnClassFromType = unsafe extern "C" fn(Il2CppType) -> Class;
+type FnGcHandleNewWeakRef = unsafe extern "C" fn(Object, bool) -> u32;
+type FnGcHandleGetTarget = unsafe extern "C" fn(u32) -> Object;
+type FnGcHandleFree = unsafe extern "C" fn(u32);
 
 struct Api {
     domain_get: FnDomainGet,
@@ -781,6 +825,9 @@ struct Api {
     runtime_invoke: Option<FnRuntimeInvoke>,
     object_new: Option<FnObjectNew>,
     class_from_type: Option<FnClassFromType>,
+    gchandle_new_weakref: Option<FnGcHandleNewWeakRef>,
+    gchandle_get_target: Option<FnGcHandleGetTarget>,
+    gchandle_free: Option<FnGcHandleFree>,
 }
 
 impl Api {
@@ -809,6 +856,9 @@ impl Api {
             runtime_invoke: sym(m, b"il2cpp_runtime_invoke\0"),
             object_new: sym(m, b"il2cpp_object_new\0"),
             class_from_type: sym(m, b"il2cpp_class_from_type\0"),
+            gchandle_new_weakref: sym(m, b"il2cpp_gchandle_new_weakref\0"),
+            gchandle_get_target: sym(m, b"il2cpp_gchandle_get_target\0"),
+            gchandle_free: sym(m, b"il2cpp_gchandle_free\0"),
         })
     }
 
@@ -936,6 +986,72 @@ impl Api {
         }
         Some((self.field_get_offset)(f))
     }
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    T0.get().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0)
+}
+
+#[inline]
+fn in_focus_cooldown() -> bool {
+    now_ms() < FOCUS_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+unsafe fn set_last_ui_manager(ui: *mut c_void) {
+    if ui.is_null() {
+        if let Some(h) = HANDLES.get() {
+            if let Some(free) = h.gchandle_free {
+                let prev = LAST_UI_MANAGER_HANDLE.swap(0, Ordering::Relaxed);
+                if prev != 0 {
+                    free(prev);
+                }
+            }
+        }
+        LAST_UI_MANAGER.store(0, Ordering::Relaxed);
+        return;
+    }
+    if let Some(h) = HANDLES.get() {
+        if let (Some(new_w), Some(get_t), Some(free)) =
+            (h.gchandle_new_weakref, h.gchandle_get_target, h.gchandle_free)
+        {
+            let cur_h = LAST_UI_MANAGER_HANDLE.load(Ordering::Relaxed);
+            if LAST_UI_MANAGER.load(Ordering::Relaxed) == ui as usize
+                && cur_h != 0
+                && get_t(cur_h) == ui
+            {
+                return;
+            }
+            let next = new_w(ui, false);
+            let prev = LAST_UI_MANAGER_HANDLE.swap(next, Ordering::Relaxed);
+            if prev != 0 {
+                free(prev);
+            }
+            LAST_UI_MANAGER.store(ui as usize, Ordering::Relaxed);
+            return;
+        }
+    }
+    LAST_UI_MANAGER.store(ui as usize, Ordering::Relaxed);
+}
+
+unsafe fn get_last_ui_manager() -> *mut c_void {
+    if let Some(h) = HANDLES.get() {
+        if let Some(get_t) = h.gchandle_get_target {
+            let cur_h = LAST_UI_MANAGER_HANDLE.load(Ordering::Relaxed);
+            if cur_h != 0 {
+                let obj = get_t(cur_h);
+                if obj.is_null() {
+                    LAST_UI_MANAGER_HANDLE.store(0, Ordering::Relaxed);
+                    LAST_UI_MANAGER.store(0, Ordering::Relaxed);
+                    if let Some(free) = h.gchandle_free {
+                        free(cur_h);
+                    }
+                }
+                return obj;
+            }
+        }
+    }
+    LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void
 }
 
 #[inline]
@@ -1142,6 +1258,7 @@ unsafe fn active_aspect_and_min() -> (f32, f32, f32) {
 unsafe fn is_resizable_window(hwnd: isize) -> bool {
     hwnd != 0
         && IsIconic(hwnd) == 0
+        && IsWindowVisible(hwnd) != 0
         && ((GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_THICKFRAME) != 0
 }
 
@@ -1189,8 +1306,169 @@ fn fit_aspect_inside(max_cw: i32, max_ch: i32, aspect: f32, min_cw: f32, min_ch:
     (cw, ch)
 }
 
+unsafe fn max_aspect_client_size(hwnd: isize) -> (i32, i32, i32, i32, WinRect) {
+    let work = monitor_work_area(hwnd);
+    let (dw, dh) = window_frame_delta(hwnd);
+    let (aspect, min_cw, min_ch) = active_aspect_and_min();
+    let avail_w = ((work.right - work.left) - dw).max(min_cw as i32);
+    let avail_h = ((work.bottom - work.top) - dh).max(min_ch as i32);
+    let (lim_cw, lim_ch) = fit_aspect_inside(avail_w, avail_h, aspect, min_cw, min_ch);
+    (lim_cw, lim_ch, dw, dh, work)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enforce_sizing_rect(
+    edge: usize,
+    r: &mut WinRect,
+    dw: i32,
+    dh: i32,
+    aspect: f32,
+    min_cw: f32,
+    min_ch: f32,
+    lim_cw: i32,
+    lim_ch: i32,
+) {
+    let cw = ((r.right - r.left) - dw) as f32;
+    let ch = ((r.bottom - r.top) - dh) as f32;
+    let max_w = (lim_cw as f32).max(min_cw);
+    let max_h = (lim_ch as f32).max(min_ch);
+
+    let (ncw_f, nch_f) = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => {
+            let mut ncw = cw.clamp(min_cw, max_w);
+            let mut nch = (ncw / aspect).clamp(min_ch, max_h);
+            ncw = (nch * aspect).clamp(min_cw, max_w);
+            (ncw, nch)
+        }
+        WMSZ_TOP | WMSZ_BOTTOM => {
+            let mut nch = ch.clamp(min_ch, max_h);
+            let mut ncw = (nch * aspect).clamp(min_cw, max_w);
+            nch = (ncw / aspect).clamp(min_ch, max_h);
+            (ncw, nch)
+        }
+        WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
+            if (cw / aspect) > ch {
+                let mut ncw = cw.clamp(min_cw, max_w);
+                let mut nch = (ncw / aspect).clamp(min_ch, max_h);
+                ncw = (nch * aspect).clamp(min_cw, max_w);
+                (ncw, nch)
+            } else {
+                let mut nch = ch.clamp(min_ch, max_h);
+                let mut ncw = (nch * aspect).clamp(min_cw, max_w);
+                nch = (ncw / aspect).clamp(min_ch, max_h);
+                (ncw, nch)
+            }
+        }
+        _ => return,
+    };
+
+    let nw = ((ncw_f.round() as i32).clamp(min_cw as i32, lim_cw.max(min_cw as i32)) & !1) + dw;
+    let nh = ((nch_f.round() as i32).clamp(min_ch as i32, lim_ch.max(min_ch as i32)) & !1) + dh;
+
+    match edge {
+        WMSZ_LEFT => {
+            r.left = r.right - nw;
+            r.bottom = r.top + nh;
+        }
+        WMSZ_RIGHT => {
+            r.right = r.left + nw;
+            r.bottom = r.top + nh;
+        }
+        WMSZ_TOP => {
+            r.top = r.bottom - nh;
+            r.right = r.left + nw;
+        }
+        WMSZ_BOTTOM => {
+            r.bottom = r.top + nh;
+            r.right = r.left + nw;
+        }
+        WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
+            if edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT {
+                r.left = r.right - nw;
+            } else {
+                r.right = r.left + nw;
+            }
+            if edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT {
+                r.top = r.bottom - nh;
+            } else {
+                r.bottom = r.top + nh;
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn enforce_window_aspect_guard(hwnd: isize) {
+    if !APP_ACTIVE.load(Ordering::Relaxed)
+        || in_focus_cooldown()
+        || GetForegroundWindow() != hwnd
+        || IN_SIZEMOVE.load(Ordering::Relaxed)
+        || IN_RESIZE_LOCK.load(Ordering::Relaxed)
+        || !is_resizable_window(hwnd)
+    {
+        return;
+    }
+
+    if IsZoomed(hwnd) != 0 {
+        IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
+        ShowWindow(hwnd, SW_RESTORE);
+        let (lim_cw, lim_ch, dw, dh, work) = max_aspect_client_size(hwnd);
+        let nw = lim_cw + dw;
+        let nh = lim_ch + dh;
+        let x = work.left + ((work.right - work.left) - nw) / 2;
+        let y = work.top + ((work.bottom - work.top) - nh) / 2;
+        SetWindowPos(hwnd, 0, x, y, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+        PSEUDO_MAXIMIZED.store(true, Ordering::Relaxed);
+        IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+        log(&format!(
+            "enforce_window_aspect_guard: un-maximized -> {lim_cw}x{lim_ch} @ ({x},{y})"
+        ));
+        sync_unity_resolution(hwnd);
+        return;
+    }
+
+    let mut cr = WinRect::default();
+    if GetClientRect(hwnd, &mut cr) == 0 {
+        return;
+    }
+    let cw = cr.right - cr.left;
+    let ch = cr.bottom - cr.top;
+    if cw < 160 || ch < 160 {
+        return;
+    }
+    let (aspect, min_cw, min_ch) = active_aspect_and_min();
+    let (lim_cw, lim_ch, dw, dh, _work) = max_aspect_client_size(hwnd);
+    if (((cw as f32) / (ch as f32)) - aspect).abs() > 0.01 || cw > lim_cw + 4 || ch > lim_ch + 4 {
+        let (ncw, nch) = fit_aspect_inside(cw.min(lim_cw), ch.min(lim_ch), aspect, min_cw, min_ch);
+        IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            ncw + dw,
+            nch + dh,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        IN_RESIZE_LOCK.store(false, Ordering::SeqCst);
+        log(&format!(
+            "enforce_window_aspect_guard: snapped {cw}x{ch} -> {ncw}x{nch}"
+        ));
+        sync_unity_resolution(hwnd);
+    } else if let Some(h) = HANDLES.get() {
+        let (uw, uh) = query_screen_size(h);
+        if (uw - cw).abs() > 2 || (uh - ch).abs() > 2 {
+            sync_unity_resolution(hwnd);
+        }
+    }
+}
+
 unsafe fn sync_unity_resolution(hwnd: isize) {
-    if !is_resizable_window(hwnd) || IN_RESIZE_LOCK.load(Ordering::Relaxed) {
+    if !APP_ACTIVE.load(Ordering::Relaxed)
+        || in_focus_cooldown()
+        || !is_resizable_window(hwnd)
+        || IN_RESIZE_LOCK.load(Ordering::Relaxed)
+    {
         return;
     }
     let Some(h) = HANDLES.get() else { return };
@@ -1204,8 +1482,18 @@ unsafe fn sync_unity_resolution(hwnd: isize) {
     if cw < 320 || ch < 320 {
         return;
     }
+    let now = now_ms();
+    if cw == LAST_SYNC_W.load(Ordering::Relaxed)
+        && ch == LAST_SYNC_H.load(Ordering::Relaxed)
+        && now.saturating_sub(LAST_SYNC_MS.load(Ordering::Relaxed)) < 500
+    {
+        return;
+    }
     let (uw, uh) = query_screen_size(h);
     if (uw - cw).abs() > 2 || (uh - ch).abs() > 2 {
+        LAST_SYNC_W.store(cw, Ordering::Relaxed);
+        LAST_SYNC_H.store(ch, Ordering::Relaxed);
+        LAST_SYNC_MS.store(now, Ordering::Relaxed);
         IN_RESIZE_LOCK.store(true, Ordering::SeqCst);
         log(&format!("sync_unity_resolution: ({uw}x{uh}) -> ({cw}x{ch})"));
         set_res(cw, ch, false, h.screen_set_res_m);
@@ -1777,7 +2065,9 @@ unsafe fn log_ui_texture_and_rect(ui: *mut c_void, tag: &str) -> Option<(i32, i3
 // ============================================================================
 
 unsafe extern "C" fn hk_set_blit_rect(this_ui: *mut c_void, orientation: i32, method: *const c_void) {
-    LAST_UI_MANAGER.store(this_ui as usize, Ordering::Relaxed);
+    seh::guard_void("hk_set_blit_rect::pre", || {
+        set_last_ui_manager(this_ui);
+    });
     // UnityEngine.ScreenOrientation: 0=Unknown, 1=Portrait, 2=PortraitUpsideDown, 3=LandscapeLeft, 4=LandscapeRight
     let is_vertical = orientation == 1 || orientation == 2;
     let prev_v = IS_VERTICAL.swap(is_vertical, Ordering::SeqCst);
@@ -1787,58 +2077,65 @@ unsafe extern "C" fn hk_set_blit_rect(this_ui: *mut c_void, orientation: i32, me
         "SetUiToFrameBufferBlitCameraRect(orientation={orientation} -> is_vertical={is_vertical}) prev={prev_v} portrait_enabled={enabled} -> want_portrait={want_portrait}"
     ));
 
-    set_prevent_reshape(want_portrait);
+    seh::guard_void("hk_set_blit_rect::state", || {
+        set_prevent_reshape(want_portrait);
+        if want_portrait {
+            if !prev_v {
+                close_steam_dialog_if_alive(this_ui);
+            }
+            apply_ui_state(this_ui, true);
+        } else {
+            apply_ui_state(this_ui, false);
+        }
+    });
 
-    if want_portrait {
-        if !prev_v {
-            close_steam_dialog_if_alive(this_ui);
-        }
-        apply_ui_state(this_ui, true);
-        if let Some(d) = H_SET_BLIT_RECT.get() {
-            d.call(this_ui, 3, method); // ScreenOrientation.LandscapeLeft (never 0/Unknown!)
-        }
-        apply_ui_state(this_ui, true);
-        sync_portrait_buttons(this_ui, true);
-    } else {
-        apply_ui_state(this_ui, false);
-        if let Some(d) = H_SET_BLIT_RECT.get() {
-            d.call(this_ui, orientation, method);
-        }
+    if let Some(d) = H_SET_BLIT_RECT.get() {
+        d.call(this_ui, if want_portrait { 3 } else { orientation }, method);
     }
 
-    if prev_v != is_vertical || want_portrait {
-        apply_window_size(want_portrait);
-    }
+    seh::guard_void("hk_set_blit_rect::post", || {
+        if want_portrait {
+            apply_ui_state(this_ui, true);
+            sync_portrait_buttons(this_ui, true);
+        }
+        if prev_v != is_vertical || want_portrait {
+            apply_window_size(want_portrait);
+        }
+    });
 }
 
 unsafe extern "C" fn hk_create_rt(this_ui: *mut c_void, method: *const c_void) {
-    LAST_UI_MANAGER.store(this_ui as usize, Ordering::Relaxed);
-    if portrait_active() {
-        if let Some(h) = HANDLES.get() {
-            let (rect, uw, uh) = compute_portrait_center_rect(h);
-            log(&format!(
-                "CreateRenderTextureFromScreen pre-apply: screen={uw}x{uh} CENTER_RECT=({:.1}, {:.1}, {:.1}, {:.1})",
-                rect.x, rect.y, rect.w, rect.h
-            ));
+    seh::guard_void("hk_create_rt::pre", || {
+        set_last_ui_manager(this_ui);
+        if portrait_active() {
+            if let Some(h) = HANDLES.get() {
+                let (rect, uw, uh) = compute_portrait_center_rect(h);
+                log(&format!(
+                    "CreateRenderTextureFromScreen pre-apply: screen={uw}x{uh} CENTER_RECT=({:.1}, {:.1}, {:.1}, {:.1})",
+                    rect.x, rect.y, rect.w, rect.h
+                ));
+            }
+            apply_ui_state(this_ui, true);
         }
-        apply_ui_state(this_ui, true);
-    }
+    });
     if let Some(d) = H_CREATE_RT.get() {
         d.call(this_ui, method);
     }
-    let tex_sz = log_ui_texture_and_rect(this_ui, "CreateRenderTextureFromScreen");
-    if portrait_active() {
-        apply_ui_state(this_ui, true);
-        if let Some((tw, _th)) = tex_sz {
-            let prev = LAST_RT_W.swap(tw, Ordering::Relaxed);
-            if prev != tw {
-                log(&format!("RT width changed {prev} -> {tw}; calling UIManager.AdjustSafeArea"));
-                call_adjust_safe_area(this_ui);
+    seh::guard_void("hk_create_rt::post", || {
+        let tex_sz = log_ui_texture_and_rect(this_ui, "CreateRenderTextureFromScreen");
+        if portrait_active() {
+            apply_ui_state(this_ui, true);
+            if let Some((tw, _th)) = tex_sz {
+                let prev = LAST_RT_W.swap(tw, Ordering::Relaxed);
+                if prev != tw {
+                    log(&format!("RT width changed {prev} -> {tw}; calling UIManager.AdjustSafeArea"));
+                    call_adjust_safe_area(this_ui);
+                }
             }
+        } else if let Some((tw, _th)) = tex_sz {
+            LAST_RT_W.store(tw, Ordering::Relaxed);
         }
-    } else if let Some((tw, _th)) = tex_sz {
-        LAST_RT_W.store(tw, Ordering::Relaxed);
-    }
+    });
 }
 
 unsafe extern "C" fn hk_uidata_set_enable(this_data: *mut c_void, enable: bool, method: *const c_void) {
@@ -1914,13 +2211,55 @@ unsafe extern "C" fn hk_wndproc(
         return 0;
     }
 
+    if msg == WM_ACTIVATEAPP {
+        APP_ACTIVE.store(wparam != 0, Ordering::Relaxed);
+        FOCUS_COOLDOWN_UNTIL_MS.store(now_ms().saturating_add(350), Ordering::Relaxed);
+    } else if msg == WM_ACTIVATE {
+        APP_ACTIVE.store((wparam & 0xFFFF) != 0, Ordering::Relaxed);
+        FOCUS_COOLDOWN_UNTIL_MS.store(now_ms().saturating_add(350), Ordering::Relaxed);
+    }
+
     if msg == WM_APP_TICK {
-        let ui = LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void;
-        let ticks = REAPPLY_RT_TICKS.load(Ordering::Relaxed);
-        if ticks > 0 {
-            REAPPLY_RT_TICKS.store(ticks - 1, Ordering::Relaxed);
-            if (ticks == 3 || ticks == 1) && !ui.is_null() && is_unity_alive(ui) {
-                let want_portrait = portrait_active();
+        seh::guard_void("hk_wndproc::tick", || {
+            if !APP_ACTIVE.load(Ordering::Relaxed) || in_focus_cooldown() {
+                return;
+            }
+            let ui = get_last_ui_manager();
+            let ui_alive = !ui.is_null() && is_unity_alive(ui);
+            let ticks = REAPPLY_RT_TICKS.load(Ordering::Relaxed);
+            if ticks > 0 {
+                REAPPLY_RT_TICKS.store(ticks - 1, Ordering::Relaxed);
+                if (ticks == 3 || ticks == 1) && ui_alive {
+                    let want_portrait = portrait_active();
+                    apply_ui_state(ui, want_portrait);
+                    if let Some(h) = HANDLES.get() {
+                        if let Some(create_rt) = h.ui_create_rt_fn {
+                            create_rt(ui, h.ui_create_rt_m);
+                        }
+                    }
+                    call_adjust_safe_area(ui);
+                }
+            }
+            if portrait_active() && ui_alive {
+                enforce_portrait_buttons(ui);
+            }
+            enforce_window_aspect_guard(hwnd);
+        });
+        return 0;
+    }
+
+    if msg == WM_APP_APPLY {
+        seh::guard_void("hk_wndproc::apply", || {
+            let want_portrait = portrait_active();
+            log(&format!("WM_APP_APPLY: want_portrait={want_portrait}"));
+            set_prevent_reshape(want_portrait);
+            apply_window_size(want_portrait);
+            REAPPLY_RT_TICKS.store(4, Ordering::Relaxed);
+            let ui = get_last_ui_manager();
+            if !ui.is_null() && is_unity_alive(ui) {
+                if want_portrait {
+                    close_steam_dialog_if_alive(ui);
+                }
                 apply_ui_state(ui, want_portrait);
                 if let Some(h) = HANDLES.get() {
                     if let Some(create_rt) = h.ui_create_rt_fn {
@@ -1928,47 +2267,26 @@ unsafe extern "C" fn hk_wndproc(
                     }
                 }
                 call_adjust_safe_area(ui);
-            }
-        }
-        if portrait_active() && !ui.is_null() {
-            enforce_portrait_buttons(ui);
-        }
-        return 0;
-    }
-
-    if msg == WM_APP_APPLY {
-        let want_portrait = portrait_active();
-        log(&format!("WM_APP_APPLY: want_portrait={want_portrait}"));
-        set_prevent_reshape(want_portrait);
-        apply_window_size(want_portrait);
-        REAPPLY_RT_TICKS.store(4, Ordering::Relaxed);
-        let ui = LAST_UI_MANAGER.load(Ordering::Relaxed) as *mut c_void;
-        if !ui.is_null() && is_unity_alive(ui) {
-            if want_portrait {
-                close_steam_dialog_if_alive(ui);
-            }
-            apply_ui_state(ui, want_portrait);
-            if let Some(h) = HANDLES.get() {
-                if let Some(create_rt) = h.ui_create_rt_fn {
-                    create_rt(ui, h.ui_create_rt_m);
+                if !want_portrait && IS_VERTICAL.load(Ordering::Relaxed) {
+                    restore_steam_band_if_alive(ui);
                 }
             }
-            call_adjust_safe_area(ui);
-            if !want_portrait && IS_VERTICAL.load(Ordering::Relaxed) {
-                restore_steam_band_if_alive(ui);
-            }
-        }
+        });
         return 0;
     }
 
     if msg == WM_APP_SYNC_RES {
         SYNC_RES_PENDING.store(false, Ordering::Release);
-        sync_unity_resolution(hwnd);
+        seh::guard_void("hk_wndproc::sync_res", || {
+            sync_unity_resolution(hwnd);
+        });
         return 0;
     }
 
     if msg == WM_APP_TOPMOST {
-        apply_always_on_top(hwnd);
+        seh::guard_void("hk_wndproc::topmost", || {
+            apply_always_on_top(hwnd);
+        });
         return 0;
     }
 
@@ -1982,75 +2300,82 @@ unsafe extern "C" fn hk_wndproc(
         return 0;
     }
 
+    if msg == WM_NCLBUTTONDBLCLK && wparam == HTCAPTION && is_resizable_window(hwnd) {
+        toggle_aspect_maximize(hwnd);
+        return 0;
+    }
+
+    if msg == WM_GETMINMAXINFO && lparam != 0 && is_resizable_window(hwnd) {
+        let _ = if let Some(d) = H_WNDPROC.get() {
+            d.call(hwnd, msg, wparam, lparam, method)
+        } else {
+            0
+        };
+        let (aspect, min_cw, min_ch) = active_aspect_and_min();
+        let (lim_cw, lim_ch, dw, dh, work) = max_aspect_client_size(hwnd);
+        let _ = aspect;
+        let mmi = &mut *(lparam as *mut MinMaxInfo);
+        mmi.pt_min_track_size = WinPoint {
+            x: min_cw as i32 + dw,
+            y: min_ch as i32 + dh,
+        };
+        mmi.pt_max_track_size = WinPoint {
+            x: lim_cw + dw,
+            y: lim_ch + dh,
+        };
+        mmi.pt_max_size = WinPoint {
+            x: lim_cw + dw,
+            y: lim_ch + dh,
+        };
+        mmi.pt_max_position = WinPoint {
+            x: work.left + ((work.right - work.left) - (lim_cw + dw)) / 2,
+            y: work.top,
+        };
+        return 0;
+    }
+
+    if msg == WM_ENTERSIZEMOVE {
+        IN_SIZEMOVE.store(true, Ordering::Relaxed);
+    }
+
     if msg == WM_SIZING && lparam != 0 && is_resizable_window(hwnd) {
         PSEUDO_MAXIMIZED.store(false, Ordering::Relaxed);
         let r = &mut *(lparam as *mut WinRect);
-        let (dw, dh) = window_frame_delta(hwnd);
         let (aspect, min_cw, min_ch) = active_aspect_and_min();
-        let cw = ((r.right - r.left) - dw) as f32;
-        let ch = ((r.bottom - r.top) - dh) as f32;
-
-        match wparam {
-            WMSZ_LEFT | WMSZ_RIGHT => {
-                let ncw = cw.max(min_cw);
-                let nch = (ncw / aspect).max(min_ch);
-                let ncw = (nch * aspect).max(min_cw);
-                let nw = (ncw.round() as i32) + dw;
-                let nh = (nch.round() as i32) + dh;
-                if wparam == WMSZ_LEFT {
-                    r.left = r.right - nw;
-                } else {
-                    r.right = r.left + nw;
-                }
-                r.bottom = r.top + nh;
-            }
-            WMSZ_TOP | WMSZ_BOTTOM => {
-                let nch = ch.max(min_ch);
-                let ncw = (nch * aspect).max(min_cw);
-                let nw = (ncw.round() as i32) + dw;
-                let nh = (nch.round() as i32) + dh;
-                if wparam == WMSZ_TOP {
-                    r.top = r.bottom - nh;
-                } else {
-                    r.bottom = r.top + nh;
-                }
-                r.right = r.left + nw;
-            }
-            WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => {
-                let nch = ch.max(min_ch);
-                let ncw = (nch * aspect).max(min_cw);
-                let nw = (ncw.round() as i32) + dw;
-                let nh = (nch.round() as i32) + dh;
-                if wparam == WMSZ_TOPLEFT || wparam == WMSZ_BOTTOMLEFT {
-                    r.left = r.right - nw;
-                } else {
-                    r.right = r.left + nw;
-                }
-                if wparam == WMSZ_TOPLEFT || wparam == WMSZ_TOPRIGHT {
-                    r.top = r.bottom - nh;
-                } else {
-                    r.bottom = r.top + nh;
-                }
-            }
-            _ => {}
-        }
+        let (lim_cw, lim_ch, dw, dh, _work) = max_aspect_client_size(hwnd);
+        enforce_sizing_rect(wparam, r, dw, dh, aspect, min_cw, min_ch, lim_cw, lim_ch);
         return 1;
+    }
+
+    if msg == WM_SIZE
+        && wparam == 2
+        && !IN_RESIZE_LOCK.load(Ordering::Relaxed)
+        && !IN_SIZEMOVE.load(Ordering::Relaxed)
+        && is_resizable_window(hwnd)
+    {
+        PostMessageW(hwnd, WM_APP_TICK, 0, 0);
     }
 
     if msg == WM_WINDOWPOSCHANGING
         && lparam != 0
         && !IN_RESIZE_LOCK.load(Ordering::Relaxed)
+        && IsIconic(hwnd) == 0
+        && IsWindowVisible(hwnd) != 0
         && is_resizable_window(hwnd)
     {
         let wp = &mut *(lparam as *mut WindowPos);
-        if (wp.flags & SWP_NOSIZE) == 0 {
-            let (dw, dh) = window_frame_delta(hwnd);
+        if (wp.flags & (SWP_NOSIZE | SWP_HIDEWINDOW)) == 0 && wp.cx > 0 && wp.cy > 0 {
+            let (aspect, min_cw, min_ch) = active_aspect_and_min();
+            let (lim_cw, lim_ch, dw, dh, _work) = max_aspect_client_size(hwnd);
             let cw = wp.cx - dw;
             let ch = wp.cy - dh;
             if cw > 0 && ch > 0 {
-                let (aspect, min_cw, min_ch) = active_aspect_and_min();
-                if (((cw as f32) / (ch as f32)) - aspect).abs() > 0.015 {
-                    let (ncw, nch) = fit_aspect_inside(cw, ch, aspect, min_cw, min_ch);
+                if (((cw as f32) / (ch as f32)) - aspect).abs() > 0.005
+                    || cw > lim_cw
+                    || ch > lim_ch
+                {
+                    let (ncw, nch) =
+                        fit_aspect_inside(cw.min(lim_cw), ch.min(lim_ch), aspect, min_cw, min_ch);
                     wp.cx = ncw + dw;
                     wp.cy = nch + dh;
                     PSEUDO_MAXIMIZED.store(false, Ordering::Relaxed);
@@ -2063,6 +2388,7 @@ unsafe extern "C" fn hk_wndproc(
     }
 
     if msg == WM_EXITSIZEMOVE && is_resizable_window(hwnd) {
+        IN_SIZEMOVE.store(false, Ordering::Relaxed);
         if !SYNC_RES_PENDING.swap(true, Ordering::AcqRel) {
             PostMessageW(hwnd, WM_APP_SYNC_RES, 0, 0);
         }
@@ -2395,6 +2721,10 @@ unsafe extern "C" fn hk_sm_log_push(
     form_type: i32,
     method: *const c_void,
 ) -> *mut c_void {
+    if portrait_active() && stack_type == 1000 {
+        log("SingleModeLogDialog.PushDialog(stackType=1000) suppressed in portrait mode");
+        return std::ptr::null_mut();
+    }
     let eff_form = if portrait_active() && stack_type != 1000 && form_type == 12 {
         9 // FormType.BIG_ONE_BUTTON (green header bar + Close button)
     } else {
@@ -2664,10 +2994,12 @@ unsafe extern "C" fn hk_dcir_form_type(this_dlg: *mut c_void, method: *const c_v
         .map(|d| d.call(this_dlg, method))
         .unwrap_or(9);
     let eff = if portrait_active() && raw == 12 { 9 } else { raw };
-    log(&format!(
-        "DialogCircleItemRequest.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
-        portrait_active()
-    ));
+    if raw != eff {
+        log(&format!(
+            "DialogCircleItemRequest.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
+            portrait_active()
+        ));
+    }
     eff
 }
 
@@ -2677,10 +3009,12 @@ unsafe extern "C" fn hk_dcirt_form_type(this_dlg: *mut c_void, method: *const c_
         .map(|d| d.call(this_dlg, method))
         .unwrap_or(9);
     let eff = if portrait_active() && raw == 12 { 9 } else { raw };
-    log(&format!(
-        "DialogCircleItemRequestToggle.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
-        portrait_active()
-    ));
+    if raw != eff {
+        log(&format!(
+            "DialogCircleItemRequestToggle.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
+            portrait_active()
+        ));
+    }
     eff
 }
 
@@ -2690,10 +3024,12 @@ unsafe extern "C" fn hk_dcird_form_type(this_dlg: *mut c_void, method: *const c_
         .map(|d| d.call(this_dlg, method))
         .unwrap_or(9);
     let eff = if portrait_active() && raw == 12 { 9 } else { raw };
-    log(&format!(
-        "DialogCircleItemRequestDetail.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
-        portrait_active()
-    ));
+    if raw != eff {
+        log(&format!(
+            "DialogCircleItemRequestDetail.GetFormType() -> {raw} (eff={eff}, portrait_active={})",
+            portrait_active()
+        ));
+    }
     eff
 }
 
@@ -2732,11 +3068,13 @@ fn hotkey_loop() {
             continue;
         }
         tick_count = tick_count.wrapping_add(1);
-        if tick_count % 3 == 0 {
+        if tick_count % 3 == 0 && APP_ACTIVE.load(Ordering::Relaxed) && !in_focus_cooldown() {
             unsafe { PostMessageW(hwnd, WM_APP_TICK, 0, 0) };
         }
         if tick_count % 4 == 0 {
-            poll_external_config(hwnd);
+            seh::guard_void("hotkey_loop::poll_cfg", || {
+                poll_external_config(hwnd);
+            });
         }
         let fg = unsafe { GetForegroundWindow() };
         if fg != hwnd {
@@ -2822,8 +3160,13 @@ fn boot() {
         }
     };
 
-    // Wait for Gallop.UIManager to be resolvable.
+    // Wait for IL2CPP domain & let assembly metadata settle before attaching.
+    std::thread::sleep(Duration::from_millis(1500));
     let thread = unsafe { (api.thread_attach)(dom) };
+    if thread.is_null() {
+        log("ERROR: il2cpp_thread_attach returned null");
+        return;
+    }
     let mut cwait = 0u64;
     let k_ui = loop {
         let k = unsafe { api.find_class(dom, "Gallop", "UIManager") };
@@ -2976,6 +3319,9 @@ fn boot() {
             runtime_invoke: api.runtime_invoke,
             field_static_get_value: api.field_static_get_value,
             field_static_set_value: api.field_static_set_value,
+            gchandle_new_weakref: api.gchandle_new_weakref,
+            gchandle_get_target: api.gchandle_get_target,
+            gchandle_free: api.gchandle_free,
             f_screen_is_vertical,
             f_open_right_reserved,
             screen_get_width_fn: std::mem::transmute(p_sw),
@@ -3400,7 +3746,9 @@ pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *m
         if !STARTED.swap(true, Ordering::SeqCst) {
             let _ = std::thread::Builder::new()
                 .name("uma_portrait".to_string())
-                .spawn(boot);
+                .spawn(|| {
+                    seh::guard_void("uma_portrait::boot", boot);
+                });
         }
     }
     1
@@ -3459,5 +3807,35 @@ no_equals_sign
         assert_eq!(clamp_pos_to_work_area(200, 50, 500, 900, work), (200, 50));
         // Window larger than work area anchors to top-left
         assert_eq!(clamp_pos_to_work_area(100, 100, 2200, 1200, work), (0, 0));
+    }
+
+    #[test]
+    fn enforce_sizing_rect_clamps_overshoot_and_keeps_aspect() {
+        let aspect = 9.0 / 16.0;
+        let (dw, dh) = (16, 39);
+        let (lim_cw, lim_ch) = (562, 1000);
+
+        // Dragging right edge way past monitor width clamps to max portrait size & keeps 9:16
+        let mut r = WinRect { left: 100, top: 20, right: 100 + 1920 + dw, bottom: 20 + 700 + dh };
+        enforce_sizing_rect(WMSZ_RIGHT, &mut r, dw, dh, aspect, 360.0, 480.0, lim_cw, lim_ch);
+        let cw = (r.right - r.left) - dw;
+        let ch = (r.bottom - r.top) - dh;
+        assert!(cw <= lim_cw && ch <= lim_ch, "got {cw}x{ch}");
+        assert!((((cw as f32) / (ch as f32)) - aspect).abs() < 0.01, "aspect drift: {cw}/{ch}");
+
+        // Dragging corner past both limits clamps within monitor limits & keeps 9:16
+        let mut r2 = WinRect { left: 0, top: 0, right: 1920 + dw, bottom: 1400 + dh };
+        enforce_sizing_rect(WMSZ_BOTTOMRIGHT, &mut r2, dw, dh, aspect, 360.0, 480.0, lim_cw, lim_ch);
+        let cw2 = (r2.right - r2.left) - dw;
+        let ch2 = (r2.bottom - r2.top) - dh;
+        assert!(cw2 <= lim_cw && ch2 <= lim_ch, "got {cw2}x{ch2}");
+        assert!((((cw2 as f32) / (ch2 as f32)) - aspect).abs() < 0.01, "aspect drift: {cw2}/{ch2}");
+
+        // Dragging smaller than minimum clamps to minimum size
+        let mut r3 = WinRect { left: 100, top: 100, right: 200, bottom: 200 };
+        enforce_sizing_rect(WMSZ_BOTTOMRIGHT, &mut r3, dw, dh, aspect, 360.0, 480.0, lim_cw, lim_ch);
+        let cw3 = (r3.right - r3.left) - dw;
+        let ch3 = (r3.bottom - r3.top) - dh;
+        assert!(cw3 >= 360 && ch3 >= 480, "got {cw3}x{ch3}");
     }
 }
