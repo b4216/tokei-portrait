@@ -1257,9 +1257,15 @@ unsafe fn set_prevent_reshape(val: bool) {
 
 unsafe fn active_aspect_and_min() -> (f32, f32, f32) {
     if portrait_active() {
-        (target_portrait_aspect(), 360.0, 480.0)
+        let aspect = target_portrait_aspect();
+        let min_ch: f32 = 320.0;
+        let min_cw: f32 = (min_ch * aspect).round();
+        (aspect, min_cw, min_ch)
     } else {
-        (16.0 / 9.0, 640.0, 360.0)
+        let aspect: f32 = 16.0 / 9.0;
+        let min_cw: f32 = 320.0;
+        let min_ch: f32 = (min_cw / aspect).round();
+        (aspect, min_cw, min_ch)
     }
 }
 
@@ -3880,11 +3886,12 @@ no_equals_sign
         assert!(cw2 <= lim_cw && ch2 <= lim_ch, "got {cw2}x{ch2}");
         assert!((((cw2 as f32) / (ch2 as f32)) - aspect).abs() < 0.01, "aspect drift: {cw2}/{ch2}");
 
-        // Dragging smaller than minimum clamps to minimum size
+        // Dragging smaller than minimum clamps to exact-aspect minimum size (JP-style small floor)
         let mut r3 = WinRect { left: 100, top: 100, right: 200, bottom: 200 };
-        enforce_sizing_rect(WMSZ_BOTTOMRIGHT, &mut r3, dw, dh, aspect, 360.0, 480.0, lim_cw, lim_ch);
+        enforce_sizing_rect(WMSZ_BOTTOMRIGHT, &mut r3, dw, dh, aspect, 180.0, 320.0, lim_cw, lim_ch);
         let cw3 = (r3.right - r3.left) - dw;
         let ch3 = (r3.bottom - r3.top) - dh;
-        assert!(cw3 >= 360 && ch3 >= 480, "got {cw3}x{ch3}");
+        assert!(cw3 >= 180 && ch3 >= 320, "got {cw3}x{ch3}");
+        assert!((((cw3 as f32) / (ch3 as f32)) - aspect).abs() < 0.01, "aspect drift: {cw3}/{ch3}");
     }
 }
