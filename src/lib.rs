@@ -3077,9 +3077,21 @@ fn hotkey_loop() {
     let mut tick_count: u32 = 0;
     loop {
         std::thread::sleep(Duration::from_millis(80));
-        let hwnd = GAME_HWND.load(Ordering::Relaxed);
+        let mut hwnd = GAME_HWND.load(Ordering::Relaxed);
         if hwnd == 0 {
-            continue;
+            let found = find_unity_window();
+            if found != 0 {
+                GAME_HWND.store(found, Ordering::Relaxed);
+                hwnd = found;
+                log(&format!("hotkey_loop captured UnityWndClass hwnd={hwnd:#x}"));
+                if ALWAYS_ON_TOP.load(Ordering::Relaxed)
+                    && !TOPMOST_APPLIED.swap(true, Ordering::AcqRel)
+                {
+                    unsafe { PostMessageW(hwnd, WM_APP_TOPMOST, 0, 0) };
+                }
+            } else {
+                continue;
+            }
         }
         tick_count = tick_count.wrapping_add(1);
         if tick_count % 3 == 0 && APP_ACTIVE.load(Ordering::Relaxed) && !in_focus_cooldown() {
@@ -3133,34 +3145,38 @@ fn hotkey_loop() {
     }
 }
 
-fn has_unity_window() -> bool {
+fn find_unity_window() -> isize {
     let cls: Vec<u16> = "UnityWndClass\0".encode_utf16().collect();
     let me = unsafe { GetCurrentProcessId() };
     let mut hwnd: isize = 0;
     loop {
         hwnd = unsafe { FindWindowExW(0, hwnd, cls.as_ptr(), std::ptr::null()) };
         if hwnd == 0 {
-            return false;
+            return 0;
         }
         let mut pid: u32 = 0;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid == me {
-            return true;
+            return hwnd;
         }
     }
 }
 
 fn wait_for_unity_window(timeout_ms: u64) -> bool {
     let mut waited = 0u64;
-    while !has_unity_window() {
+    loop {
+        let hwnd = find_unity_window();
+        if hwnd != 0 {
+            GAME_HWND.store(hwnd, Ordering::Relaxed);
+            log(&format!("UnityWndClass ready ({waited}ms, hwnd={hwnd:#x})"));
+            return true;
+        }
         std::thread::sleep(Duration::from_millis(100));
         waited += 100;
         if waited >= timeout_ms {
             return false;
         }
     }
-    log(&format!("UnityWndClass ready ({waited}ms)"));
-    true
 }
 
 fn boot() {
